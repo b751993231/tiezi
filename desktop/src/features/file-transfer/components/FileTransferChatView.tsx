@@ -48,6 +48,7 @@ import { TransferMessageItem } from "./TransferMessageItem";
 import { TransferPeerAvatar } from "./TransferPeerAvatar";
 import { TransferComposer } from "./TransferComposer";
 import { TransferContextMenu } from "./TransferContextMenu";
+import { ReceivedFilesPanel } from "./ReceivedFilesPanel";
 import ConfirmDialog from "../../../shared/components/ConfirmDialog";
 import { formatError } from "../../../shared/lib/errorMessage";
 import { unfinishedPending } from "../utils/pendingMatch";
@@ -96,6 +97,7 @@ const FileTransferChatView = ({
     const [showClearConfirm, setShowClearConfirm] = useState(false);
     const [isClearing, setIsClearing] = useState(false);
     const [filterType, setFilterType] = useState<FileTransferFilterType>("all");
+    const [viewMode, setViewMode] = useState<"chat" | "files">("chat");
     const [searchQuery, setSearchQuery] = useState<string>("");
     const [showSearchBar, setShowSearchBar] = useState<boolean>(false);
     const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1186,7 +1188,33 @@ const FileTransferChatView = ({
                 />
             )}
 
+            {/* View tabs: chat stream / received files */}
+            <div className="wt-view-tabs" role="tablist" aria-label={t("ft_tab_received")}>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "chat"}
+                    className={`wt-view-tab${viewMode === "chat" ? " is-active" : ""}`}
+                    onClick={() => setViewMode("chat")}
+                >
+                    {t("ft_tab_chat")}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "files"}
+                    className={`wt-view-tab${viewMode === "files" ? " is-active" : ""}`}
+                    onClick={() => {
+                        setViewMode("files");
+                        setShowSearchBar(false);
+                    }}
+                >
+                    {t("ft_tab_received")}
+                </button>
+            </div>
+
             {/* Search & Filter Bar */}
+            {viewMode === "chat" && (
             <TransferFilterBar
                 t={t}
                 showSearchBar={showSearchBar}
@@ -1198,6 +1226,7 @@ const FileTransferChatView = ({
                 isFiltering={isFiltering}
                 filteredCount={filteredMessages.length}
             />
+            )}
 
             <ConfirmDialog
                 open={showClearConfirm}
@@ -1211,8 +1240,12 @@ const FileTransferChatView = ({
                 onClose={() => setShowClearConfirm(false)}
             />
 
-            {/* Chat Box */}
-            <div className="wt-chat-box" ref={chatBoxRef}>
+            {/* Chat Box (kept mounted in files view so scroll state survives) */}
+            <div
+                className="wt-chat-box"
+                ref={chatBoxRef}
+                style={viewMode === "files" ? { display: "none" } : undefined}
+            >
                 {messages.length === 0 && (
                     <div className="wt-empty-state">
                         {hasOnlineDevices ? (
@@ -1410,6 +1443,9 @@ const FileTransferChatView = ({
                 })}
                 <div ref={messagesEndRef} />
             </div>
+
+            {/* Received files list */}
+            {viewMode === "files" && <ReceivedFilesPanel t={t} />}
 
             {/* Composer */}
             <TransferComposer

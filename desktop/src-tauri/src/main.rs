@@ -298,6 +298,7 @@ fn main() -> AppResult<()> {
             app::commands::save_file_batch,
             services::file_transfer::send_chat_message,
             services::file_transfer::get_chat_history,
+            services::file_transfer::list_received_files,
             services::file_transfer::get_online_devices,
             services::file_transfer::clear_chat_history,
             services::file_transfer::open_file_transfer_folder,

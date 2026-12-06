@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -12,8 +12,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as ImagePicker from 'expo-image-picker';
 import * as SecureStore from 'expo-secure-store';
-import * as Sharing from 'expo-sharing';
-import { b64Decode, b64Encode } from '../core/bytes';
+import { b64Decode } from '../core/bytes';
 import { platformRandom } from '../core/random';
 import {
   LanClient,
@@ -21,6 +20,18 @@ import {
   encodeSocketFrame,
   type TransferMessage,
 } from '../lan/client';
+import {
+  chooseExportDir,
+  deleteReceivedFile,
+  exportReceivedFile,
+  formatFileSize,
+  formatReceivedTime,
+  loadExportDir,
+  loadReceivedFiles,
+  openReceivedFile,
+  saveReceivedFile,
+  type ReceivedFile,
+} from '../lan/receivedFiles';
 import { lanSocketUrl, parsePairingUrl, type LanConnection } from '../lan/pairing';
 import type { AppController } from '../state/appController';
 
@@ -50,6 +61,8 @@ export function TransferScreen({
   const [draft, setDraft] = useState('');
   const [status, setStatus] = useState('未连接');
   const [busy, setBusy] = useState(false);
+  const [received, setReceived] = useState<ReceivedFile[]>([]);
+  const [exportDir, setExportDir] = useState<string | null>(null);
   const clientRef = useRef<LanClient | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const lastIdRef = useRef(0);
@@ -97,6 +110,22 @@ export function TransferScreen({
       }
     };
   }, []);
+
+  // Received files persist on disk + in AsyncStorage: load them (and the
+  // chosen export folder) once, independent of the connection state.
+  useEffect(() => {
+    void loadReceivedFiles()
+      .then(setReceived)
+      .catch(() => undefined);
+    void loadExportDir()
+      .then(setExportDir)
+      .catch(() => undefined);
+  }, []);
+
+  const receivedById = useMemo(
+    () => new Map(received.map((r) => [r.messageId, r])),
+    [received],
+  );
 
   // Restore a saved pairing on mount; accept a fresh scan when it arrives.
   useEffect(() => {
@@ -204,27 +233,113 @@ export function TransferScreen({
     await uploadAsset(asset.uri, asset.name, asset.size ?? 0, asset.mimeType);
   };
 
+  const openRecord = useCallback(async (record: ReceivedFile) => {
+    try {
+      await openReceivedFile(record);
+    } catch (error) {
+      Alert.alert('打开失败', error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
   const downloadMessage = async (message: TransferMessage) => {
+    const existing = receivedById.get(message.id);
+    if (existing) {
+      await openRecord(existing);
+      return;
+    }
     if (!clientRef.current) return;
     setBusy(true);
     try {
       const bytes = await clientRef.current.downloadFileBytes(message.content);
-      const name = LanClient.fileNameOf(message.content);
-      const path = `${FileSystem.cacheDirectory}${Date.now()}-${name}`;
-      await FileSystem.writeAsStringAsync(path, b64Encode(bytes), {
-        encoding: FileSystem.EncodingType.Base64,
+      const record = await saveReceivedFile({
+        messageId: message.id,
+        name: LanClient.fileNameOf(message.content),
+        msgType: message.msg_type,
+        senderName: message.sender_name,
+        bytes,
       });
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(path);
-      } else {
-        Alert.alert('已保存', path);
+      setReceived((prev) => [record, ...prev.filter((r) => r.messageId !== record.messageId)]);
+      // Best-effort second copy into the user-visible folder, when chosen.
+      let exported = false;
+      if (exportDir) {
+        try {
+          await exportReceivedFile(record, exportDir);
+          exported = true;
+        } catch {
+          exported = false;
+        }
       }
+      Alert.alert(
+        '已保存',
+        exported
+          ? `「${record.name}」已存入收到的文件，并另存到你选的目录。`
+          : `「${record.name}」已存入收到的文件，随时可以打开。`,
+        [
+          { text: '打开', onPress: () => void openRecord(record) },
+          { text: '好', style: 'cancel' },
+        ],
+      );
     } catch (error) {
       Alert.alert('下载失败', error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
   };
+
+  const pickExportDir = async () => {
+    try {
+      const dir = await chooseExportDir();
+      if (dir) {
+        setExportDir(dir);
+        Alert.alert('已设置', '以后下载的文件会自动另存一份到这个目录；已保存的文件可点「另存」。');
+      }
+    } catch (error) {
+      Alert.alert('设置失败', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const exportRecord = async (record: ReceivedFile) => {
+    try {
+      let dir = exportDir;
+      if (!dir) {
+        dir = await chooseExportDir();
+        if (!dir) return;
+        setExportDir(dir);
+      }
+      await exportReceivedFile(record, dir);
+      Alert.alert('已另存', `「${record.name}」已存到你选的目录。`);
+    } catch (error) {
+      Alert.alert('另存失败', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const removeRecord = (record: ReceivedFile) => {
+    Alert.alert('删除文件', `要删除「${record.name}」吗？`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void deleteReceivedFile(record)
+            .then(() => setReceived((prev) => prev.filter((r) => r.localUri !== record.localUri)))
+            .catch((error) =>
+              Alert.alert('删除失败', error instanceof Error ? error.message : String(error)),
+            );
+        },
+      },
+    ]);
+  };
+
+  const receivedSection = (
+    <ReceivedFilesSection
+      records={received}
+      exportDir={exportDir}
+      onOpen={(record) => void openRecord(record)}
+      onExport={(record) => void exportRecord(record)}
+      onDelete={removeRecord}
+      onChooseDir={() => void pickExportDir()}
+    />
+  );
 
   if (!connection) {
     return (
@@ -255,6 +370,7 @@ export function TransferScreen({
         >
           <Text>连接</Text>
         </Pressable>
+        {receivedSection}
       </View>
     );
   }
@@ -293,11 +409,14 @@ export function TransferScreen({
               <Text>
                 {item.msg_type === 'image' ? '图片' : '文件'}：{LanClient.fileNameOf(item.content)}
               </Text>
-              <Text style={styles.bubbleMeta}>点按下载 · {item.sender_name}</Text>
+              <Text style={styles.bubbleMeta}>
+                {receivedById.has(item.id) ? '已保存 · 点按打开' : '点按下载'} · {item.sender_name}
+              </Text>
             </Pressable>
           )
         }
       />
+      {receivedSection}
       <View style={styles.composer}>
         <TextInput
           style={[styles.input, styles.composerInput]}
@@ -314,9 +433,68 @@ export function TransferScreen({
           <Text>发图片</Text>
         </Pressable>
         <Pressable style={styles.button} onPress={() => void pickFile()} disabled={busy}>
-          <Text>发文件</Text>
+          <Text>添加文件</Text>
         </Pressable>
       </View>
+    </View>
+  );
+}
+
+function ReceivedFilesSection({
+  records,
+  exportDir,
+  onOpen,
+  onExport,
+  onDelete,
+  onChooseDir,
+}: {
+  records: ReceivedFile[];
+  exportDir: string | null;
+  onOpen: (record: ReceivedFile) => void;
+  onExport: (record: ReceivedFile) => void;
+  onDelete: (record: ReceivedFile) => void;
+  onChooseDir: () => void;
+}) {
+  return (
+    <View style={styles.receivedBox}>
+      <View style={styles.statusRow}>
+        <Text style={styles.sectionTitle}>收到的文件</Text>
+        <Pressable onPress={onChooseDir}>
+          <Text style={styles.link}>{exportDir ? '另存目录已设置 · 更换' : '设置另存目录'}</Text>
+        </Pressable>
+      </View>
+      {records.length === 0 ? (
+        <Text style={styles.hint}>还没有保存的文件。点按上方的文件消息，下载后会一直留在这里。</Text>
+      ) : (
+        <FlatList
+          data={records}
+          keyExtractor={(r) => r.localUri}
+          style={styles.receivedList}
+          nestedScrollEnabled
+          renderItem={({ item }) => (
+            <Pressable style={styles.receivedRow} onPress={() => onOpen(item)}>
+              <Text numberOfLines={1} style={styles.receivedName}>
+                {item.name}
+              </Text>
+              <Text style={styles.bubbleMeta}>
+                {formatFileSize(item.size)} · {formatReceivedTime(item.receivedAt)} · 来自{' '}
+                {item.senderName}
+              </Text>
+              <View style={styles.receivedActions}>
+                <Pressable hitSlop={6} onPress={() => onOpen(item)}>
+                  <Text style={styles.link}>打开</Text>
+                </Pressable>
+                <Pressable hitSlop={6} onPress={() => onExport(item)}>
+                  <Text style={styles.link}>另存到下载目录</Text>
+                </Pressable>
+                <Pressable hitSlop={6} onPress={() => onDelete(item)}>
+                  <Text style={styles.link}>删除</Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          )}
+        />
+      )}
     </View>
   );
 }
@@ -353,4 +531,22 @@ const styles = StyleSheet.create({
   bubbleMeta: { fontSize: 11, color: '#667085' },
   composer: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   composerInput: { flex: 1 },
+  receivedBox: {
+    borderTopWidth: 1,
+    borderTopColor: '#e4e7ec',
+    paddingTop: 8,
+    gap: 6,
+  },
+  sectionTitle: { fontSize: 15, fontWeight: '600' },
+  receivedList: { maxHeight: 190 },
+  receivedRow: {
+    borderWidth: 1,
+    borderColor: '#e4e7ec',
+    borderRadius: 10,
+    padding: 10,
+    marginVertical: 3,
+    gap: 2,
+  },
+  receivedName: { fontSize: 14, fontWeight: '500' },
+  receivedActions: { flexDirection: 'row', gap: 16, marginTop: 4 },
 });

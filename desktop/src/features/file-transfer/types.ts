@@ -66,3 +66,16 @@ export interface ExpandedTransferItem {
 }
 
 export type FileTransferFilterType = 'all' | 'file' | 'media' | 'text';
+
+/** One row of the received-files list (see the `list_received_files` command). */
+export interface ReceivedFileInfo {
+  name: string;
+  path: string;
+  size: number;
+  /** Receive time (record) or file modified time (folder scan), epoch ms. */
+  received_at: number;
+  /** Sender display name; null when only the folder scan knows the file. */
+  sender_name: string | null;
+  msg_type: string;
+  exists: boolean;
+}

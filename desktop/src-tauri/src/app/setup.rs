@@ -545,8 +545,9 @@ fn setup_state(
     )));
     crate::services::clipboard::start_session_file_sweeper(app.handle().clone(), &app_dir);
     crate::app::commands::thumbnail_cmd::init_thumbnail_cache(app.handle());
+    let chat_state = crate::services::file_transfer::initial_chat_state(&app_dir);
     app.manage(AppDataDir(std::sync::Mutex::new(app_dir)));
-    app.manage(crate::services::file_transfer::ChatState::default());
+    app.manage(chat_state);
     app.manage(crate::services::file_transfer::SharedFileState(
         std::sync::Mutex::new(std::collections::HashMap::new()),
     ));

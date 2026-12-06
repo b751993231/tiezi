@@ -11,6 +11,7 @@ use axum::{
     Router,
 };
 use base64::Engine;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +52,48 @@ const MAX_SHARED_FILE_TOKENS: usize = 1_024;
 const MAX_CHAT_MESSAGES: usize = 5_000;
 const MAX_FILES_PER_BATCH: usize = 2_000;
 static NEXT_CHAT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The chat history used to live only in memory, so a restart wiped every
+/// trace of received files while the files themselves stayed in the
+/// transfer folder. It is now mirrored to this file in the app data dir.
+const CHAT_HISTORY_FILE: &str = "file_transfer_history.json";
+
+fn chat_history_file(app_handle: &AppHandle) -> Option<std::path::PathBuf> {
+    app_handle
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(CHAT_HISTORY_FILE))
+}
+
+fn persist_chat_history(app_handle: &AppHandle, msgs: &[Message]) {
+    let Some(path) = chat_history_file(app_handle) else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(msgs) else {
+        return;
+    };
+    // Write-then-rename, so a crash mid-write keeps the previous history.
+    let tmp_path = path.with_extension("json.tmp");
+    if std::fs::write(&tmp_path, json).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &path);
+    }
+}
+
+/// Builds the startup chat state from the persisted history (see
+/// `CHAT_HISTORY_FILE`), restoring the message-id counter past every
+/// loaded id so new messages never reuse one.
+pub fn initial_chat_state(app_dir: &std::path::Path) -> ChatState {
+    let path = app_dir.join(CHAT_HISTORY_FILE);
+    let msgs: Vec<Message> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if let Some(max_id) = msgs.iter().map(|msg| msg.id).max() {
+        NEXT_CHAT_MESSAGE_ID.fetch_max(max_id + 1, Ordering::Relaxed);
+    }
+    ChatState(Mutex::new(msgs))
+}
 
 pub(super) fn register_shared_file(app_handle: &AppHandle, file_path: String) -> Option<String> {
     if !std::path::Path::new(&file_path).is_file() {
@@ -260,6 +303,7 @@ pub fn clear_chat_history(app_handle: AppHandle) -> Result<(), String> {
     if let Ok(mut msgs) = app_handle.state::<ChatState>().0.lock() {
         msgs.clear();
     }
+    persist_chat_history(&app_handle, &[]);
     if let Some(ws_state) = app_handle.try_state::<WsBroadcaster>() {
         if let Ok(guard) = ws_state.0.lock() {
             if let Some(tx) = guard.as_ref() {
@@ -272,6 +316,96 @@ pub fn clear_chat_history(app_handle: AppHandle) -> Result<(), String> {
     }
     let _ = app_handle.emit("chat-history-cleared", ());
     Ok(())
+}
+
+/// The received-files list for the transfer page: one row per file that
+/// arrived over LAN transfer. Rows come from the transfer records first
+/// (they know the sender and receive time); a scan of the transfer folder
+/// then adds any file the records missed — an older install's downloads,
+/// or records lost before history was persisted. Every path comes from a
+/// record or the folder scan, never from user input.
+#[tauri::command]
+pub fn list_received_files(app_handle: AppHandle) -> Vec<ReceivedFileInfo> {
+    let mut by_path: HashMap<String, ReceivedFileInfo> = HashMap::new();
+
+    if let Ok(msgs) = app_handle.state::<ChatState>().0.lock() {
+        for msg in msgs.iter() {
+            if msg.direction != "in" {
+                continue;
+            }
+            let Some(path) = msg.file_path.clone() else {
+                continue;
+            };
+            let meta = std::fs::metadata(&path).ok();
+            let exists = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+            let entry = ReceivedFileInfo {
+                name: std::path::Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone()),
+                size: meta
+                    .as_ref()
+                    .map(|m| m.len())
+                    .or(msg.file_size)
+                    .unwrap_or(0),
+                path: path.clone(),
+                received_at: msg.timestamp,
+                sender_name: Some(msg.sender_name.clone()),
+                msg_type: msg.msg_type.clone(),
+                exists,
+            };
+            // Several records can point at one path; keep the newest.
+            match by_path.get(&path) {
+                Some(old) if old.received_at >= entry.received_at => {}
+                _ => {
+                    by_path.insert(path, entry);
+                }
+            }
+        }
+    }
+
+    let save_dir = std::path::PathBuf::from(get_active_file_transfer_path(app_handle.clone()));
+    if let Ok(entries) = std::fs::read_dir(&save_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            // `.tmp_*` entries are unfinished uploads, not received files.
+            if file_name.starts_with(".tmp_") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let path = entry.path().to_string_lossy().to_string();
+            if by_path.contains_key(&path) {
+                continue;
+            }
+            let received_at = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map(|age| age.as_millis() as i64)
+                .unwrap_or(0);
+            by_path.insert(
+                path.clone(),
+                ReceivedFileInfo {
+                    name: file_name,
+                    size: meta.len(),
+                    msg_type: transfer_message_type(&path).to_string(),
+                    path,
+                    received_at,
+                    sender_name: None,
+                    exists: true,
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<ReceivedFileInfo> = by_path.into_values().collect();
+    list.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+    list
 }
 
 #[tauri::command]
@@ -861,6 +995,7 @@ pub fn append_message_with_batch(
         let excess = msgs.len() - MAX_CHAT_MESSAGES;
         msgs.drain(..excess);
     }
+    let snapshot = msgs.clone();
     drop(msgs);
     if let Some(ws_state) = app.try_state::<WsBroadcaster>() {
         if let Ok(guard) = ws_state.0.lock() {
@@ -872,6 +1007,7 @@ pub fn append_message_with_batch(
         }
     }
     let _ = app.emit("new-chat-message", msg);
+    persist_chat_history(app, &snapshot);
 }
 
 pub async fn register_received_file(

@@ -61,6 +61,22 @@ pub struct FileBatchMetadata {
     pub total_size: u64,
 }
 
+/// One row of the received-files list: a file that arrived over LAN
+/// transfer (or was found in the transfer folder without a record).
+#[derive(Clone, Serialize)]
+pub struct ReceivedFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    /// Receive time from the transfer record, or the file's modified
+    /// time for folder-scan finds. Milliseconds since the epoch.
+    pub received_at: i64,
+    /// Who sent it; `None` when only the folder scan knows the file.
+    pub sender_name: Option<String>,
+    pub msg_type: String, // "file", "image", "video"
+    pub exists: bool,
+}
+
 #[derive(Clone, Serialize)]
 pub struct StatusPayload {
     pub enabled: bool,
