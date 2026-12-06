@@ -1,0 +1,1 @@
+{"compilerOptions":{"noUncheckedIndexedAccess":false,"strict":true,"types":["node"]},"exclude":["node_modules","scripts","tests","modules/*/android"],"extends":"expo/tsconfig.base","include":["**/*.ts","**/*.tsx",".expo/types/**/*.ts","expo-env.d.ts"]}
