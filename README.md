@@ -10,7 +10,7 @@
 
 **安卓端**
 
-<img src="docs/images/mobile-main.jpg" height="480" alt="安卓端主界面"> <img src="docs/images/mobile-settings2.jpg" height="480" alt="安卓端设置">
+<img src="docs/images/mobile-main.jpg" height="480" alt="安卓端主界面"> <img src="docs/images/mobile-settings3.jpg" height="480" alt="安卓端设置">
 
 ## 组成
 
