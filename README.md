@@ -2,6 +2,16 @@
 
 把剪贴板（文字、图片、文件）在自己的电脑和手机之间同步，数据只经过自家的 NAS 和中转服务，全程端到端加密（E2E），服务器上只见密文。
 
+## 预览
+
+桌面端：
+
+<img src="docs/images/desktop-main.jpg" width="420" alt="桌面端主界面"> <img src="docs/images/desktop-settings.jpg" width="300" alt="桌面端设置">
+
+安卓端：
+
+<img src="docs/images/mobile-main.jpg" width="300" alt="安卓端主界面"> <img src="docs/images/mobile-settings.jpg" width="300" alt="安卓端设置">
+
 ## 组成
 
 - `desktop/` — 桌面端（Windows）：基于 [jimuzhe/tiez-clipboard](https://github.com/jimuzhe/tiez-clipboard) 的 fork，GPL-3.0（见 `desktop/LICENSE`）。移除了作者服务器（公告、自动更新、主题商店、用量回传），主题功能整体去掉，同步改为自家 WebDAV + 自研中转，E2E 默认全程开启。
