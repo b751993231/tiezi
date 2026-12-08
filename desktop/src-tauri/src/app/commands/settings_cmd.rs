@@ -579,6 +579,11 @@ pub fn get_relay_running() -> bool {
 }
 
 #[tauri::command]
+pub fn get_relay_last_error() -> Option<crate::services::relay::RelayLastError> {
+    crate::services::relay::get_relay_last_error()
+}
+
+#[tauri::command]
 pub fn restart_relay_client(app_handle: AppHandle) {
     crate::services::relay::restart_relay_client(app_handle)
 }

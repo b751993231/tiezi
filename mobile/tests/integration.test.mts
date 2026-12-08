@@ -36,14 +36,18 @@ class MemoryKV {
 const KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
 const keyring = E2eKeyring.parse(KEY)!;
 
-function makeEngine(stub: ReturnType<typeof createWebDavStub>, deviceId: string) {
+function makeEngine(
+  stub: ReturnType<typeof createWebDavStub>,
+  deviceId: string,
+  fetchImpl: typeof stub.fetchImpl = stub.fetchImpl,
+) {
   const client = new WebDavClient({
     url: 'http://dav.test',
     username: 'u',
     password: 'p',
     basePath: 'tiez-sync',
     keys: keyring,
-    fetchImpl: stub.fetchImpl as never,
+    fetchImpl: fetchImpl as never,
   });
   return new SyncEngine({
     client,
@@ -55,7 +59,24 @@ function makeEngine(stub: ReturnType<typeof createWebDavStub>, deviceId: string)
 }
 
 const stub = createWebDavStub();
-const phone = makeEngine(stub, 'mobile-test');
+// Text-first proof: the phone's image-blob uploads are parked behind a
+// gate, so its first sync can only publish the text items; the image may
+// only appear after the gate opens and the background publish settles.
+let releaseImageBlobs: () => void = () => {};
+const imageBlobGate = new Promise<void>((resolve) => {
+  releaseImageBlobs = resolve;
+});
+const gatedFetch = async (url: string, init?: { method?: string }) => {
+  if (
+    (init?.method ?? 'GET').toUpperCase() === 'PUT' &&
+    url.includes('/blobs/') &&
+    url.includes('/image_')
+  ) {
+    await imageBlobGate;
+  }
+  return stub.fetchImpl(url, init as never);
+};
+const phone = makeEngine(stub, 'mobile-test', gatedFetch as typeof stub.fetchImpl);
 const desktop = makeEngine(stub, 'desktop-test');
 
 // --- phone creates items: plain text, a long text (content blob), an image
@@ -83,11 +104,29 @@ await phone.upsertLocalItem(
 );
 await phone.sync();
 
-// --- everything on the "server" except head.json must be sealed ------------
-const headBytes = stub.files.get('/tiez-sync/head.json');
+// --- with the image gate closed, only the text batch is published -----------
+let headBytes = stub.files.get('/tiez-sync/head.json');
 assert.ok(headBytes, 'head.json exists');
-const head = JSON.parse(new TextDecoder().decode(headBytes));
-assert.equal(head.devices['mobile-test'].latest_op_seq, 1);
+let head = JSON.parse(new TextDecoder().decode(headBytes));
+assert.equal(head.devices['mobile-test'].latest_op_seq, 1, 'only the light ops batch so far');
+await desktop.sync();
+const earlyPulled = await desktop.mergedItems();
+assert.equal(earlyPulled.length, 3, 'texts land first');
+assert.equal(
+  earlyPulled.some((i) => i.content_type === 'image'),
+  false,
+  'image must wait for its background publish',
+);
+
+// --- open the gate: the image follows in the background ----------------------
+releaseImageBlobs();
+await phone.whenBackgroundSettled();
+headBytes = stub.files.get('/tiez-sync/head.json');
+assert.ok(headBytes, 'head.json exists');
+head = JSON.parse(new TextDecoder().decode(headBytes));
+assert.equal(head.devices['mobile-test'].latest_op_seq, 2, 'image published as the second batch');
+
+// --- everything on the "server" except head.json must be sealed ------------
 let sealedCount = 0;
 for (const [filePath, bytes] of stub.files) {
   if (filePath.endsWith('head.json')) continue;

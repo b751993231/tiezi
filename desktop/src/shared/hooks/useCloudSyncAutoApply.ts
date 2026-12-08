@@ -6,8 +6,8 @@ import { CLOUD_SYNC_ENABLED } from "../config/edition";
 import {
     LAST_APPLIED_STORAGE_KEY,
     autoApplyItemKey,
+    pickAutoApplyCandidate,
     pickNewestItem,
-    shouldAutoApply,
 } from "../lib/cloudAutoApply";
 import type { ClipboardEntry } from "../types/clipboard";
 
@@ -20,23 +20,33 @@ import type { ClipboardEntry } from "../types/clipboard";
  * paste: false) as the panel's copy action, so the backend marks the
  * clipboard content as app-set (LAST_APP_SET_HASH in clipboard_ops.rs) and
  * the local capture pipeline ignores it: no duplicate entry, no re-upload.
+ *
+ * The decision (see cloudAutoApply.ts) works off persisted state — the
+ * set of entry keys seen at the last evaluation plus the last applied
+ * key — not off catching the "syncing" event before the run starts. The
+ * old snapshot-on-syncing design lost arrivals whenever the sync events
+ * raced the webview (app start, chained runs), which is exactly when
+ * catch-up syncs happen. Evaluations run when a sync finishes with
+ * received items, and once on mount if a finished sync was never
+ * evaluated (its last_sync_at is newer than the stored watermark).
  */
 
-// One page is enough to contain the newest entry: the activity ordering
-// lists pinned entries first and the rest by sort_at descending, so the
-// entry with the maximum sort_at is either pinned (inside the first rows)
-// or the first unpinned row.
+// One page is enough to contain the newest entries: the activity ordering
+// lists pinned entries first and the rest by sort_at descending.
 const HISTORY_PAGE_SIZE = 100;
 
-const fetchNewestItem = async (): Promise<ClipboardEntry | null> => {
-    const items = await invoke<ClipboardEntry[]>("get_clipboard_history", {
+/** localStorage key for the entry keys present at the last evaluation. */
+const SEEN_KEYS_STORAGE_KEY = "tiez_cloud_auto_apply_seen_keys";
+/** localStorage key for the last_sync_at of the last evaluated sync. */
+const LAST_EVAL_SYNC_STORAGE_KEY = "tiez_cloud_auto_apply_last_eval_sync_at";
+
+const fetchItems = async (): Promise<ClipboardEntry[]> =>
+    invoke<ClipboardEntry[]>("get_clipboard_history", {
         limit: HISTORY_PAGE_SIZE,
         offset: 0,
         contentType: undefined,
         sortMode: "activity",
     });
-    return pickNewestItem(items);
-};
 
 // Same rule as invokeContentFor in useClipboardActions: media content is
 // resolved from the database by id on the backend; sending it is waste.
@@ -45,92 +55,116 @@ const invokeContentFor = (item: ClipboardEntry): string =>
         ? ""
         : item.content;
 
-const readLastAppliedKey = (): string | null => {
+const readString = (key: string): string | null => {
     try {
-        return window.localStorage.getItem(LAST_APPLIED_STORAGE_KEY);
+        return window.localStorage.getItem(key);
     } catch {
         return null;
     }
 };
 
-const storeLastAppliedKey = (key: string): void => {
+const storeString = (key: string, value: string): void => {
     try {
-        window.localStorage.setItem(LAST_APPLIED_STORAGE_KEY, key);
+        window.localStorage.setItem(key, value);
     } catch {
         // Storage unavailable: worst case an entry is applied twice.
     }
+};
+
+const readSeenKeys = (): Set<string> => {
+    try {
+        const raw = window.localStorage.getItem(SEEN_KEYS_STORAGE_KEY);
+        const parsed: unknown = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(parsed) ? parsed.filter((k) => typeof k === "string") : []);
+    } catch {
+        return new Set();
+    }
+};
+
+const readLastEvalSyncAt = (): number => {
+    const raw = readString(LAST_EVAL_SYNC_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
 };
 
 export const useCloudSyncAutoApply = (): void => {
     useEffect(() => {
         if (!CLOUD_SYNC_ENABLED) return;
         let disposed = false;
-        let baselineReady = false;
-        let topKeyAtSyncStart: Promise<string | null> | null = null;
+        let evaluating = false;
 
-        // First run after this feature ships: never retro-apply what is
-        // already in the history. Record the current newest entry as the
-        // baseline; only entries that arrive afterwards can be applied.
-        void (async () => {
-            if (readLastAppliedKey() === null) {
-                const newest = await fetchNewestItem().catch(() => null);
-                if (!disposed && newest) {
-                    storeLastAppliedKey(autoApplyItemKey(newest));
+        const evaluate = async (lastSyncAt: number | null): Promise<void> => {
+            if (evaluating || disposed) return;
+            evaluating = true;
+            try {
+                const items = await fetchItems().catch(() => null);
+                if (disposed || !items) return;
+                const keys = items.map(autoApplyItemKey);
+                const lastAppliedKey = readString(LAST_APPLIED_STORAGE_KEY);
+                if (lastAppliedKey === null) {
+                    // First run after this feature ships: never retro-apply
+                    // what is already in the history. Record the baseline;
+                    // only entries that arrive afterwards can be applied.
+                    const newest = pickNewestItem(items);
+                    if (newest) {
+                        storeString(LAST_APPLIED_STORAGE_KEY, autoApplyItemKey(newest));
+                    }
+                } else {
+                    const candidate = pickAutoApplyCandidate(items, readSeenKeys(), lastAppliedKey);
+                    if (candidate) {
+                        try {
+                            await invoke("copy_to_clipboard", {
+                                content: invokeContentFor(candidate),
+                                contentType: candidate.content_type,
+                                paste: false,
+                                id: candidate.id,
+                                deleteAfterUse: false,
+                                pasteWithFormat: true,
+                                moveToTop: false,
+                            });
+                            storeString(LAST_APPLIED_STORAGE_KEY, autoApplyItemKey(candidate));
+                        } catch (err) {
+                            console.error("Cloud sync auto-apply to clipboard failed:", err);
+                        }
+                    }
                 }
+                storeString(SEEN_KEYS_STORAGE_KEY, JSON.stringify(keys));
+                if (lastSyncAt !== null) {
+                    storeString(LAST_EVAL_SYNC_STORAGE_KEY, String(lastSyncAt));
+                }
+            } finally {
+                evaluating = false;
             }
-            baselineReady = true;
+        };
+
+        // A sync that finished before this webview was listening (app
+        // start) still gets its evaluation, once, via the persisted
+        // status: only if it received items and was never evaluated.
+        void (async () => {
+            const status = await invoke<CloudSyncStatusPayload>("get_cloud_sync_status").catch(
+                () => null
+            );
+            if (disposed || !status) return;
+            const lastSyncAt = status.last_sync_at ?? null;
+            if (
+                lastSyncAt !== null &&
+                lastSyncAt > readLastEvalSyncAt() &&
+                (status.received_items ?? 0) > 0
+            ) {
+                await evaluate(lastSyncAt);
+            } else if (readString(LAST_APPLIED_STORAGE_KEY) === null) {
+                // No qualifying sync yet, but the baseline still has to be
+                // recorded before the first one lands.
+                await evaluate(null);
+            }
         })();
 
         const unlisten = listen<CloudSyncStatusPayload>("cloud-sync-status", (event) => {
             const payload = event.payload;
-            if (payload.state === "syncing") {
-                // Snapshot the newest entry before this run merges anything;
-                // sync runs are serialized in the backend, and the matching
-                // "idle" event arrives after this snapshot was taken.
-                topKeyAtSyncStart = fetchNewestItem()
-                    .then((item) => (item ? autoApplyItemKey(item) : null))
-                    .catch(() => null);
-                return;
-            }
-            if (payload.state === "error" || payload.state === "disabled") {
-                topKeyAtSyncStart = null;
-                return;
-            }
             if (payload.state !== "idle" || (payload.received_items ?? 0) <= 0) {
                 return;
             }
-            const snapshot = topKeyAtSyncStart;
-            topKeyAtSyncStart = null;
-            if (!snapshot || !baselineReady) return;
-            void (async () => {
-                const startKey = await snapshot;
-                if (disposed || startKey === null) return;
-                const candidate = await fetchNewestItem().catch(() => null);
-                if (disposed || !candidate) return;
-                if (
-                    !shouldAutoApply({
-                        candidate,
-                        topKeyAtSyncStart: startKey,
-                        lastAppliedKey: readLastAppliedKey(),
-                    })
-                ) {
-                    return;
-                }
-                try {
-                    await invoke("copy_to_clipboard", {
-                        content: invokeContentFor(candidate),
-                        contentType: candidate.content_type,
-                        paste: false,
-                        id: candidate.id,
-                        deleteAfterUse: false,
-                        pasteWithFormat: true,
-                        moveToTop: false,
-                    });
-                    storeLastAppliedKey(autoApplyItemKey(candidate));
-                } catch (err) {
-                    console.error("Cloud sync auto-apply to clipboard failed:", err);
-                }
-            })();
+            void evaluate(payload.last_sync_at ?? null);
         });
 
         return () => {

@@ -33,6 +33,8 @@
     "android": "expo run:android",
     "start": "expo start",
     "test:integration": "node --experimental-transform-types --import ./tests/register.mjs tests/integration.test.mts",
+    "test:economy": "node --experimental-transform-types --import ./tests/register.mjs tests/sync-economy.test.mts",
+    "test:gate": "node --experimental-transform-types --import ./tests/register.mjs tests/sync-gate.test.mts",
     "test:vectors": "node --experimental-transform-types --import ./tests/register.mjs scripts/e2e-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/lan-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/relay-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/keybackup-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/autoapply-vectors.test.mts",
     "typecheck": "tsc --noEmit"
   },

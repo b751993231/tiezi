@@ -108,7 +108,7 @@ const CloudSyncSettingsGroup = ({
 }: CloudSyncSettingsGroupProps) => {
     const normalizeInterval = (raw: string) => {
         const parsed = Number.parseInt(raw, 10);
-        if (!Number.isFinite(parsed)) return "120";
+        if (!Number.isFinite(parsed)) return "30";
         return String(Math.min(3600, Math.max(5, parsed)));
     };
     const normalizeSnapshotIntervalMin = (raw: string) => {
@@ -205,7 +205,7 @@ const CloudSyncSettingsGroup = ({
                                     setCloudSyncIntervalSec(next);
                                     saveCloudSync("cloud_sync_interval_sec", next);
                                 }}
-                                placeholder="120"
+                                placeholder="30"
                             />
                         </div>
                     )}

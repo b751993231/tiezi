@@ -510,7 +510,7 @@ pub fn seed_defaults(conn: &Connection) -> Result<()> {
         [],
     );
     let _ = conn.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES ('cloud_sync_interval_sec', '120')",
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('cloud_sync_interval_sec', '30')",
         [],
     );
     let _ = conn.execute(

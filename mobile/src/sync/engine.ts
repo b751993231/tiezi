@@ -55,6 +55,19 @@ export function syncKeyOf(item: CloudItem): string | null {
   return hash ? `${item.content_type}:${hash}` : null;
 }
 
+/**
+ * Stamp the protocol content hash on an item that still carries inline
+ * content but no hash. The desktop sets content_hash at creation; without
+ * it, an item's sync key is computed from its content only while inline —
+ * once the content moves into a blob, every unstamped item of that type
+ * would collapse onto the same empty-content key.
+ */
+function stampContentHash(item: CloudItem): void {
+  if (item.content_hash === 0 && item.content && !item.content_blob_hash) {
+    item.content_hash = syncContentHash(item.content_type, item.content);
+  }
+}
+
 export function resolvedContentHash(item: CloudItem): number {
   // With a blob, `content` may be empty or a placeholder: trust the stored hash.
   if (item.deleted_at === 0 && item.content && !item.content_blob_hash) {
@@ -62,6 +75,23 @@ export function resolvedContentHash(item: CloudItem): number {
   }
   return item.content_hash || syncContentHash(item.content_type, item.content);
 }
+
+type BlobRef = { kind: string; hash: string };
+
+/** Blob payloads an item points at (content first, then html). */
+function blobRefsOf(item: CloudItem): BlobRef[] {
+  const refs: BlobRef[] = [];
+  if (item.content_blob_hash) {
+    refs.push({
+      kind: item.content_type === 'image' ? 'image' : 'content',
+      hash: item.content_blob_hash,
+    });
+  }
+  if (item.html_blob_hash) refs.push({ kind: 'html', hash: item.html_blob_hash });
+  return refs;
+}
+
+const VERIFIED_BLOBS_CAP = 1000;
 
 function digestOf(item: CloudItem): string {
   return itemDigest({
@@ -101,6 +131,10 @@ export class SyncEngine {
   private readonly now: () => number;
   /** Fired after a push that actually uploaded something (controller sends the relay notice). */
   onUploaded: (() => void) | null = null;
+  /** Fired when a background task (deferred blob verification or a deferred
+   * image publish) finished after sync() already returned. */
+  onBackgroundUpdate: (() => void) | null = null;
+  private backgroundTasks = new Set<Promise<void>>();
 
   constructor(private readonly deps: EngineDeps) {
     this.now = deps.now ?? Date.now;
@@ -148,15 +182,22 @@ export class SyncEngine {
 
   /** Add or replace an item in this device's own store (it will be pushed on the next push()). */
   async upsertLocalItem(item: CloudItem): Promise<void> {
+    const stamped = normalizeItem(item);
+    stampContentHash(stamped);
     const local = await this.loadLocalItems();
-    const merged = collapseBySyncKey([...local, normalizeItem(item)]);
+    const merged = collapseBySyncKey([...local, stamped]);
     await this.saveJson('local.items', sortDesc([...merged.values()]).slice(0, MAX_LOCAL_ITEMS));
   }
 
   async upsertLocalItems(items: CloudItem[]): Promise<void> {
     if (!items.length) return;
+    const stamped = items.map((i) => {
+      const normalized = normalizeItem(i);
+      stampContentHash(normalized);
+      return normalized;
+    });
     const local = await this.loadLocalItems();
-    const merged = collapseBySyncKey([...local, ...items.map((i) => normalizeItem(i))]);
+    const merged = collapseBySyncKey([...local, ...stamped]);
     await this.saveJson('local.items', sortDesc([...merged.values()]).slice(0, MAX_LOCAL_ITEMS));
   }
 
@@ -164,6 +205,7 @@ export class SyncEngine {
 
   /** Move an item's oversized payloads into blobs, in place (desktop thresholds). */
   private async externalizeItem(item: CloudItem): Promise<void> {
+    stampContentHash(item);
     if (item.deleted_at > 0) return;
     if (item.content_type === 'image') {
       if (item.content && !item.content_blob_hash) {
@@ -198,26 +240,81 @@ export class SyncEngine {
     return out;
   }
 
+  // ---- background work -----------------------------------------------------
+
+  private trackBackground(task: Promise<void>): void {
+    const wrapped = task
+      .catch(() => {})
+      .then(() => {
+        this.backgroundTasks.delete(wrapped);
+        this.onBackgroundUpdate?.();
+      });
+    this.backgroundTasks.add(wrapped);
+  }
+
+  /** Resolves once every background task queued so far has finished. */
+  async whenBackgroundSettled(): Promise<void> {
+    while (this.backgroundTasks.size > 0) {
+      await Promise.allSettled([...this.backgroundTasks]);
+    }
+  }
+
+  // ---- blob verification ---------------------------------------------------
+
   /**
-   * Drop items whose blobs cannot be read (the desktop does the same), but
-   * keep the survivors in wire form: blob payloads are re-fetched on demand
-   * (hydrateItem) instead of being stored locally.
+   * Blob hashes this device has already read successfully. Blobs are
+   * content-addressed and immutable, so a hash verified once never needs
+   * downloading again just to prove it exists.
    */
-  private async filterReadable(items: CloudItem[]): Promise<CloudItem[]> {
-    const kept: CloudItem[] = [];
-    for (const item of items) {
-      if (!item.content_blob_hash && !item.html_blob_hash) {
-        kept.push(item);
-        continue;
-      }
+  private async loadVerifiedBlobs(): Promise<Set<string>> {
+    return new Set(await this.loadJson<string[]>('pull.verifiedBlobs', []));
+  }
+
+  private async saveVerifiedBlobs(set: Set<string>): Promise<void> {
+    await this.saveJson('pull.verifiedBlobs', [...set].slice(-VERIFIED_BLOBS_CAP));
+  }
+
+  /** Download each of the item's not-yet-verified blobs once; false when one is unreadable. */
+  private async verifyItemBlobs(item: CloudItem, verified: Set<string>): Promise<boolean> {
+    let changed = false;
+    for (const ref of blobRefsOf(item)) {
+      if (verified.has(ref.hash)) continue;
       try {
-        await this.hydrateItem(item);
-        kept.push(item);
+        await this.client.getBlob(ref.kind, ref.hash);
+        verified.add(ref.hash);
+        changed = true;
       } catch {
-        // One lost blob must not hide the rest.
+        return false;
       }
     }
-    return kept;
+    if (changed) await this.saveVerifiedBlobs(verified);
+    return true;
+  }
+
+  /**
+   * Background half of a pull: verify the blobs of freshly pulled items
+   * (once ever, thanks to the verified set) and drop pulled items whose
+   * blob is genuinely gone. The foreground pull never waits for this, so
+   * pulled items are stored in wire form and text is usable immediately;
+   * blob payloads are still fetched on demand by hydrateItem.
+   */
+  private async verifyPulledBlobs(items: CloudItem[]): Promise<void> {
+    const verified = await this.loadVerifiedBlobs();
+    const brokenKeys = new Set<string>();
+    for (const item of items) {
+      if (blobRefsOf(item).length === 0) continue;
+      if (!(await this.verifyItemBlobs(item, verified))) {
+        const syncKey = syncKeyOf(item);
+        if (syncKey) brokenKeys.add(syncKey);
+      }
+    }
+    if (brokenKeys.size === 0) return;
+    const pulled = await this.loadPulledItems();
+    const kept = pulled.filter((item) => {
+      const syncKey = syncKeyOf(item);
+      return !syncKey || !brokenKeys.has(syncKey);
+    });
+    if (kept.length !== pulled.length) await this.saveJson('pulled.items', kept);
   }
 
   // ---- head ----------------------------------------------------------------
@@ -312,8 +409,13 @@ export class SyncEngine {
   // ---- push ------------------------------------------------------------------
 
   /**
-   * Push this device's changes: one ops batch for the deltas, a fresh
-   * snapshot of everything local, then the head. Returns what was uploaded.
+   * Push this device's changes, text first: light deltas are externalized
+   * and uploaded as one ops batch right away, while images whose payload
+   * is still inline are published afterwards by a background task
+   * (publishHeavyItems), so a photo never delays text. The full snapshot
+   * is only re-uploaded when something was actually published (or none
+   * exists yet), and a round with no changes writes nothing at all.
+   * Returns what the foreground phase uploaded.
    */
   async push(): Promise<{ uploadedOps: number; seq: number }> {
     const { client, deviceId } = this.deps;
@@ -322,17 +424,116 @@ export class SyncEngine {
 
     const localItems = await this.loadLocalItems();
     const collapsed = collapseBySyncKey(localItems);
-    const wireItems: CloudItem[] = [];
+
+    // Partition: an image whose payload is still inline is heavy — its
+    // blob upload is deferred to the background. Everything else is
+    // light; light items are externalized now (their blobs are small,
+    // and the item is unusable without them).
+    const lightWire: CloudItem[] = [];
+    const heavyRaw: CloudItem[] = [];
     for (const item of collapsed.values()) {
       const copy = { ...item };
-      await this.externalizeItem(copy);
-      wireItems.push(copy);
+      if (
+        copy.content_type === 'image' &&
+        copy.deleted_at === 0 &&
+        copy.content &&
+        !copy.content_blob_hash
+      ) {
+        heavyRaw.push(copy);
+      } else {
+        await this.externalizeItem(copy);
+        lightWire.push(copy);
+      }
     }
 
     const previousIndex = await this.loadJson<Record<string, string>>('local.index', {});
-    const nextIndex: Record<string, string> = {};
+    const nextIndex: Record<string, string> = { ...previousIndex };
+    const lightDeltas: CloudItem[] = [];
+    for (const item of lightWire) {
+      const syncKey = syncKeyOf(item);
+      if (!syncKey) continue;
+      const digest = digestOf(item);
+      nextIndex[syncKey] = digest;
+      if (previousIndex[syncKey] !== digest) lightDeltas.push(item);
+    }
+    lightDeltas.sort((a, b) => a.timestamp - b.timestamp);
+
+    // The remote head is authoritative: never reuse a sequence number.
+    let seq = Math.max(
+      await this.loadJson<number>('local.seq', 0),
+      head.devices[deviceId]?.latest_op_seq ?? 0,
+    );
+    if (lightDeltas.length > 0) {
+      seq += 1;
+      const batch: OpsBatch = { device_id: deviceId, seq, updated_at: this.now(), entries: lightDeltas };
+      await client.putJson(`${client.paths.ops}/${opsFilename(deviceId, seq)}`, batch, 'ops', this.deps.random);
+      await this.saveJson('local.seq', seq);
+    }
+
+    const hadSnapshot = (head.devices[deviceId]?.snapshot_updated_at ?? 0) > 0;
+    let snapshotUploaded = false;
+    if (lightDeltas.length > 0 || !hadSnapshot) {
+      const snapshot: DeviceSnapshot = {
+        device_id: deviceId,
+        updated_at: this.now(),
+        latest_op_seq: seq,
+        entries: sortDesc(lightWire),
+      };
+      await client.putJson(`${client.paths.devices}/${deviceId}.json`, snapshot, 'snapshot', this.deps.random);
+      snapshotUploaded = true;
+    }
+    // The local store keeps heavy items in their inline form until the
+    // background publish swaps in the externalized form.
+    await this.saveJson('local.items', sortDesc([...lightWire, ...heavyRaw]).slice(0, MAX_LOCAL_ITEMS));
+    await this.saveJson('local.index', nextIndex);
+
+    if (lightDeltas.length > 0 || snapshotUploaded) {
+      const entry = (head.devices[deviceId] ??= emptyDeviceHead());
+      entry.latest_op_seq = Math.max(entry.latest_op_seq, seq);
+      if (snapshotUploaded) {
+        entry.snapshot_updated_at = this.now();
+        entry.snapshot_op_seq = Math.max(entry.snapshot_op_seq, seq);
+      }
+      head.updated_at = this.now();
+      await this.uploadHead(head);
+      if (lightDeltas.length > 0) {
+        await this.deleteOlderOwnOps(seq).catch(() => {});
+        this.onUploaded?.();
+      }
+    }
+
+    if (heavyRaw.length > 0) {
+      this.trackBackground(this.publishHeavyItems(heavyRaw));
+    }
+    return { uploadedOps: lightDeltas.length, seq };
+  }
+
+  /**
+   * Background second half of a push: upload the deferred image blobs,
+   * then publish those items as their own ops batch plus a fresh snapshot
+   * of the whole store. Failures are swallowed by the background tracker:
+   * unpublished items keep their old index digest, so the next push
+   * retries them.
+   */
+  private async publishHeavyItems(rawItems: CloudItem[]): Promise<void> {
+    const { client, deviceId } = this.deps;
+    const wire: CloudItem[] = [];
+    for (const raw of rawItems) {
+      const copy = { ...raw };
+      await this.externalizeItem(copy);
+      wire.push(copy);
+    }
+    const wireByInlineKey = new Map<string, CloudItem>();
+    rawItems.forEach((raw, i) => {
+      const keyBefore = syncKeyOf(raw);
+      if (keyBefore) wireByInlineKey.set(keyBefore, wire[i]);
+    });
+
+    const head = await this.resolveHead();
+    const previousIndex = await this.loadJson<Record<string, string>>('local.index', {});
+    const nextIndex: Record<string, string> = { ...previousIndex };
     const deltas: CloudItem[] = [];
-    for (const item of wireItems) {
+    for (const item of wire) {
       const syncKey = syncKeyOf(item);
       if (!syncKey) continue;
       const digest = digestOf(item);
@@ -341,7 +542,6 @@ export class SyncEngine {
     }
     deltas.sort((a, b) => a.timestamp - b.timestamp);
 
-    // The remote head is authoritative: never reuse a sequence number.
     let seq = Math.max(
       await this.loadJson<number>('local.seq', 0),
       head.devices[deviceId]?.latest_op_seq ?? 0,
@@ -353,14 +553,36 @@ export class SyncEngine {
       await this.saveJson('local.seq', seq);
     }
 
+    // Swap the externalized forms into the local store, then snapshot the
+    // whole store (the first snapshot that includes these items).
+    const localNow = await this.loadLocalItems();
+    const swapped = localNow.map((item) => {
+      const syncKey = syncKeyOf(item);
+      return (syncKey && wireByInlineKey.get(syncKey)) || item;
+    });
+    for (const item of wire) {
+      const syncKey = syncKeyOf(item);
+      if (syncKey && !swapped.some((i) => syncKeyOf(i) === syncKey)) swapped.push(item);
+    }
+    const snapshotEntries: CloudItem[] = [];
+    for (const item of collapseBySyncKey(swapped).values()) {
+      const copy = { ...item };
+      await this.externalizeItem(copy);
+      snapshotEntries.push(copy);
+    }
     const snapshot: DeviceSnapshot = {
       device_id: deviceId,
       updated_at: this.now(),
       latest_op_seq: seq,
-      entries: sortDesc(wireItems),
+      entries: sortDesc(snapshotEntries),
     };
     await client.putJson(`${client.paths.devices}/${deviceId}.json`, snapshot, 'snapshot', this.deps.random);
-    await this.saveJson('local.items', sortDesc(wireItems).slice(0, MAX_LOCAL_ITEMS));
+    await this.saveJson('local.items', sortDesc(snapshotEntries).slice(0, MAX_LOCAL_ITEMS));
+    // Everything in the snapshot is published now: index it all.
+    for (const item of snapshotEntries) {
+      const syncKey = syncKeyOf(item);
+      if (syncKey) nextIndex[syncKey] = digestOf(item);
+    }
     await this.saveJson('local.index', nextIndex);
 
     const entry = (head.devices[deviceId] ??= emptyDeviceHead());
@@ -374,7 +596,6 @@ export class SyncEngine {
       await this.deleteOlderOwnOps(seq).catch(() => {});
       this.onUploaded?.();
     }
-    return { uploadedOps: deltas.length, seq };
   }
 
   /** Own ops older than the latest are spent: the snapshot covers them. */
@@ -399,6 +620,7 @@ export class SyncEngine {
     const cursors = await this.loadJson<Record<string, number>>('pull.cursors', {});
     let pulled = await this.loadPulledItems();
     let headStale = false;
+    const pendingVerify: CloudItem[] = [];
 
     for (const [peerId, peerHead] of Object.entries(head.devices)) {
       if (peerId === deviceId || peerHead.latest_op_seq <= 0) continue;
@@ -429,7 +651,8 @@ export class SyncEngine {
           headStale = true;
           break;
         }
-        const entries = await this.filterReadable(batch.entries.map((e) => normalizeItem(e)));
+        const entries = batch.entries.map((e) => normalizeItem(e));
+        for (const entry of entries) if (blobRefsOf(entry).length > 0) pendingVerify.push(entry);
         pulled = sortDesc([...collapseBySyncKey([...pulled, ...entries]).values()]).slice(0, MAX_PULLED_ITEMS);
         lastSeq = Math.max(lastSeq, batch.seq, seq);
         cursors[peerId] = lastSeq;
@@ -442,21 +665,29 @@ export class SyncEngine {
       await this.uploadHead(head).catch(() => {});
     }
 
-    // Snapshots, newest device first.
+    // Snapshots, newest device first. A peer whose snapshot has not moved
+    // since we last applied it is skipped outright (one cursor per peer),
+    // so a no-change pull downloads no snapshot at all.
+    const snapshotCursors = await this.loadJson<Record<string, number>>('pull.snapshotCursors', {});
     const snapshotPeers = Object.entries(head.devices)
       .filter(([id, h]) => id !== deviceId && h.snapshot_updated_at > 0)
       .sort((a, b) => b[1].snapshot_updated_at - a[1].snapshot_updated_at);
-    for (const [peerId] of snapshotPeers) {
+    for (const [peerId, peerHead] of snapshotPeers) {
+      if ((snapshotCursors[peerId] ?? 0) >= peerHead.snapshot_updated_at) continue;
       const snapshot = await client
         .getJson<DeviceSnapshot>(`${client.paths.devices}/${peerId}.json`, 'snapshot')
         .catch(() => null);
       if (!snapshot || !Array.isArray(snapshot.entries)) continue;
-      const entries = await this.filterReadable(snapshot.entries.map((e) => normalizeItem(e)));
+      const entries = snapshot.entries.map((e) => normalizeItem(e));
+      for (const entry of entries) if (blobRefsOf(entry).length > 0) pendingVerify.push(entry);
       pulled = sortDesc([...collapseBySyncKey([...pulled, ...entries]).values()]).slice(0, MAX_PULLED_ITEMS);
+      snapshotCursors[peerId] = peerHead.snapshot_updated_at;
     }
 
     await this.saveJson('pull.cursors', cursors);
+    await this.saveJson('pull.snapshotCursors', snapshotCursors);
     await this.saveJson('pulled.items', pulled);
+    if (pendingVerify.length > 0) this.trackBackground(this.verifyPulledBlobs(pendingVerify));
     return { items: pulled, headStale };
   }
 

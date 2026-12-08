@@ -21,6 +21,7 @@ interface SyncSettingsGroupProps {
     LabelWithHint: ComponentType<LabelWithHintProps>;
     relayEnabled: boolean;
     relayStatus: "connected" | "disconnected" | "connecting";
+    relayLastError: { reason: string; at_unix: number } | null;
     setRelayEnabled: (val: boolean) => void;
     saveRelay: (key: string, val: string) => void;
     relayUrl: string;
@@ -45,6 +46,7 @@ const SyncSettingsGroup = ({
     LabelWithHint,
     relayEnabled,
     relayStatus,
+    relayLastError,
     setRelayEnabled,
     saveRelay,
     relayUrl,
@@ -90,6 +92,11 @@ const SyncSettingsGroup = ({
                         }}
                     />
                 </div>
+                {relayEnabled && relayStatus !== "connected" && relayLastError && (
+                    <div className="setting-item is-child">
+                        <span className="item-desc">{t('relay_last_error')}: {relayLastError.reason} · {new Date(relayLastError.at_unix * 1000).toLocaleString()}</span>
+                    </div>
+                )}
                 {relayEnabled && (
                     <>
                         <div className="setting-item is-child">

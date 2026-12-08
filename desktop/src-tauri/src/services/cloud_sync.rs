@@ -21,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 use urlencoding::decode;
 
-const DEFAULT_INTERVAL_SECS: u64 = 120;
+const DEFAULT_INTERVAL_SECS: u64 = 30;
 const MIN_INTERVAL_SECS: u64 = 5;
 const MAX_INTERVAL_SECS: u64 = 3600;
 const DEFAULT_SNAPSHOT_INTERVAL_MIN: i64 = 720;

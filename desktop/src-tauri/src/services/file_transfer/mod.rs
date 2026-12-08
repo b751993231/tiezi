@@ -714,9 +714,38 @@ pub async fn toggle_file_server(
         }
         let actual_ip = get_local_ip_addr(app_handle.clone());
         let server_info = app_handle.state::<ServerInfo>();
-        let access_token = uuid::Uuid::new_v4().to_string();
-        let Some(lan_key) = sealed::generate_key() else {
-            return Err("Failed to create the transfer key".to_string());
+        // Pairing credentials are stable: generated once, stored in the
+        // settings DB, and reloaded on every start. Regenerating them per
+        // start (the old behaviour) invalidated the phone's saved pairing
+        // every time, forcing a fresh QR scan for every transfer session.
+        let creds_db = app_handle.state::<DbState>();
+        let access_token = match creds_db.settings_repo.get("file_server_access_token") {
+            Ok(Some(saved)) if !saved.is_empty() => saved,
+            _ => {
+                let fresh = uuid::Uuid::new_v4().to_string();
+                let _ = creds_db
+                    .settings_repo
+                    .set("file_server_access_token", &fresh);
+                fresh
+            }
+        };
+        let lan_key = match creds_db
+            .settings_repo
+            .get("file_server_lan_key")
+            .ok()
+            .flatten()
+            .and_then(|saved| sealed::decode_key(&saved))
+        {
+            Some(saved_key) => saved_key,
+            None => {
+                let Some(fresh_key) = sealed::generate_key() else {
+                    return Err("Failed to create the transfer key".to_string());
+                };
+                let _ = creds_db
+                    .settings_repo
+                    .set("file_server_lan_key", &sealed::encode_key(&fresh_key));
+                fresh_key
+            }
         };
         *server_info.lan_key.lock().unwrap() = Some(lan_key);
         server_info.port.store(actual_port, Ordering::SeqCst);

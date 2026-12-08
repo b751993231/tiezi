@@ -69,4 +69,43 @@ assert.equal(pickAutoApplyCandidate([peerSameMs], NO_LOCAL, applied), peerSameMs
 // user tapped copy on it, or it arrived via relay) is no longer foreign.
 assert.equal(pickAutoApplyCandidate([peerFresh], new Set([keyOf(peerFresh)]), null), null);
 
+// A peer FILE on top must not block the peer text under it: files cannot
+// be pasted, so the picker skips them instead of giving up. (Before this,
+// the file was picked, "applied" as text, marked — and the text behind
+// it could never reach the clipboard again.)
+const fileItem = (name: string, timestamp: number): CloudItem =>
+  normalizeItem({ content_type: 'file', content: name, source_app: 'desktop', timestamp });
+const peerFile = fileItem('report.pdf', 5_000);
+const peerTextUnderFile = text('text under the file', 4_500);
+assert.equal(pickAutoApplyCandidate([peerFile, peerTextUnderFile], NO_LOCAL, null), peerTextUnderFile);
+
+// Same for a peer video on top.
+const peerVideo = normalizeItem({
+  content_type: 'video',
+  content: 'clip.mp4',
+  source_app: 'desktop',
+  timestamp: 5_500,
+});
+assert.equal(pickAutoApplyCandidate([peerVideo, peerTextUnderFile], NO_LOCAL, null), peerTextUnderFile);
+
+// Skipping a file does not license rolling back past the applied mark:
+// the text under the file is older than the mark, so nothing applies.
+assert.equal(pickAutoApplyCandidate([peerFile, peerStale], NO_LOCAL, applied), null);
+
+// A local item still stops the scan even with a peer file above it: the
+// user's own newest copy wins over everything older.
+assert.equal(
+  pickAutoApplyCandidate([peerFile, ownNewest, peerTextUnderFile], new Set([keyOf(ownNewest)]), null),
+  null,
+);
+
+// A peer image on top is applicable and is picked as before.
+const peerImage = normalizeItem({
+  content_type: 'image',
+  content: 'data:image/png;base64,AAAA',
+  source_app: 'desktop',
+  timestamp: 6_000,
+});
+assert.equal(pickAutoApplyCandidate([peerImage, peerTextUnderFile], NO_LOCAL, null), peerImage);
+
 console.log('autoapply vectors ok');

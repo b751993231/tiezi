@@ -1,7 +1,9 @@
 //! Encryption for LAN transfer (docs/LAN-TRANSFER-ENCRYPTION.md).
 //!
-//! The pairing QR code carries a fresh 32-byte key in its URL fragment, which
-//! browsers never send over the network. Every request and response body on
+//! The pairing QR code carries a 32-byte key in its URL fragment, which
+//! browsers never send over the network. The key (and the access token) is
+//! generated once and kept in the desktop's settings, so a phone pairs
+//! exactly once and reconnects on its own after either side restarts. Every request and response body on
 //! the `/s/*` routes and every frame of a `?s=1` WebSocket is a sealed box:
 //!
 //! ```text
@@ -35,6 +37,11 @@ pub fn generate_key() -> Option<LanKey> {
 
 pub fn encode_key(key: &LanKey) -> String {
     URL_SAFE_NO_PAD.encode(key)
+}
+
+pub fn decode_key(encoded: &str) -> Option<LanKey> {
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    bytes.try_into().ok()
 }
 
 fn aad(kind: &str) -> Vec<u8> {

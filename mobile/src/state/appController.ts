@@ -17,6 +17,7 @@ import { lastAppliedMarkFor, pickAutoApplyCandidate, type LastAppliedMark } from
 import { normalizeItem, type CloudItem, type SyncHead } from '../sync/types';
 import { WebDavClient, normalizeBasePath } from '../sync/webdav';
 import { asyncStorageKv, loadSettings, saveSettings, type Settings } from '../store/settings';
+import { SyncGate } from './syncGate';
 import { applyConfigQr, type ConfigQrPayload } from '../store/configQr';
 import {
   KEY_BACKUP_FILE,
@@ -75,6 +76,7 @@ export class AppController {
   settingsEpoch = 0;
 
   private engine: SyncEngine | null = null;
+  private syncGate = new SyncGate();
   private relay: RelayClient | null = null;
   private inbox: ClipboardInbox | null = null;
   private noticeGate = new NoticeGate();
@@ -157,6 +159,7 @@ export class AppController {
       random: platformRandom,
     });
     engine.onUploaded = () => this.notifyPeers();
+    engine.onBackgroundUpdate = () => this.refreshItems();
     this.engine = engine;
   }
 
@@ -188,21 +191,30 @@ export class AppController {
       this.postSyncNotice('尚未配置同步');
       return;
     }
-    if (this.syncing) return;
+    // Requests that arrive while a sync is already running go through
+    // the gate, which queues one more pass instead of dropping them:
+    // the running pass started before the change that prompted the
+    // request (a fresh capture is upserted only after the opening pass,
+    // then asks for its upload pass) and cannot pick that change up.
+    const engine = this.engine;
     this.syncing = true;
-    this.lastSyncError = null;
-    this.emit();
     try {
-      await this.engine.sync();
-      this.refreshItems();
-      await this.autoApplyLatestSyncedItem();
-      this.postSyncNotice('同步完成');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.lastSyncError = message;
-      this.postSyncNotice(`同步失败：${message}`);
+      await this.syncGate.run(async () => {
+        this.lastSyncError = null;
+        this.emit();
+        try {
+          await engine.sync();
+          this.refreshItems();
+          await this.autoApplyLatestSyncedItem();
+          this.postSyncNotice('同步完成');
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.lastSyncError = message;
+          this.postSyncNotice(`同步失败：${message}`);
+        }
+      });
     } finally {
-      this.syncing = false;
+      this.syncing = this.syncGate.isRunning;
       this.emit();
     }
   }
@@ -253,29 +265,67 @@ export class AppController {
   }
 
   /**
-   * On app open: capture the phone's current clipboard into history, then
-   * sync. Text and image are both captured; Android only lets a foreground
-   * app read the clipboard, which is exactly this moment.
+   * On app open: sync, and capture the phone's current clipboard into
+   * history alongside it (not one after the other). Text and image are
+   * both captured; Android only lets a foreground app read the
+   * clipboard, which is exactly this moment.
    */
   async captureClipboardAndSync(): Promise<void> {
+    // The sync starts immediately and the clipboard read runs alongside
+    // it, not in front of it: what the user opened the app for is the
+    // peer's newest content, and making the download queue behind a
+    // local clipboard read (which Android can stall) only added dead
+    // time. The capture's store WRITE still waits for the sync to
+    // finish — the engine rewrites the local store while publishing,
+    // and an upsert landing mid-sync would be overwritten.
+    const syncDone = this.syncNow();
+    let captured: CloudItem | null = null;
     if (this.engine) {
       try {
         const image = await this.clipboard.getImageDataUrl().catch(() => null);
         const text = image ? null : await this.clipboard.getText().catch(() => null);
-        if (image) {
-          await this.engine.upsertLocalItem(
-            normalizeItem({ content_type: 'image', content: image, source_app: 'Android 剪贴板' }),
-          );
-        } else if (text) {
-          await this.engine.upsertLocalItem(
-            normalizeItem({ content_type: 'text', content: text, source_app: 'Android 剪贴板' }),
-          );
-        }
+        captured = image
+          ? normalizeItem({ content_type: 'image', content: image, source_app: 'Android 剪贴板' })
+          : text
+            ? normalizeItem({ content_type: 'text', content: text, source_app: 'Android 剪贴板' })
+            : null;
       } catch {
         // Clipboard capture is best-effort; sync still runs.
       }
     }
-    await this.syncNow();
+    await syncDone;
+    let freshText: string | null = null;
+    if (captured && this.engine) {
+      try {
+        // Skip the upsert when this exact content is already in the
+        // local store: re-capturing it would re-stamp it with the
+        // current time on every app open, parking a stale local item
+        // on top of the merged history forever and blocking every
+        // peer item the sync brings in.
+        const key = syncKeyOf(captured);
+        const local = await this.engine.loadLocalItems();
+        if (!key || !local.some((entry) => syncKeyOf(entry) === key)) {
+          await this.engine.upsertLocalItem(captured);
+          if (captured.content_type === 'text') freshText = captured.content;
+          // Upload the fresh capture promptly instead of leaving it
+          // for whenever the next sync happens to run.
+          await this.syncNow();
+        }
+      } catch {
+        // Best-effort, same as the capture itself.
+      }
+    }
+    // A fresh text capture also goes out over the relay right away:
+    // waiting for the desktop's next WebDAV poll instead is what made
+    // phone -> desktop copies take minutes.
+    if (freshText && this.relay) {
+      try {
+        const payload = buildClipboardPayload(freshText, this.keyring(), platformRandom, Date.now());
+        await this.relay.send('clipboard', payload);
+      } catch {
+        // Relay unreachable: the WebDAV copy is already on its way.
+      }
+    }
   }
 
   // ---- item actions -------------------------------------------------------

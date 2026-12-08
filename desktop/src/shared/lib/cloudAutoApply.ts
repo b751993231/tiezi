@@ -8,13 +8,16 @@ import { hasSensitiveTag } from "./sensitiveTags";
  * pushes did this; WebDAV sync only filled the history list).
  *
  * Entries carry no origin-device marker (cloud items are keyed by content
- * hash, see apply_remote_changes in cloud_sync.rs), so "came from another
- * device" is inferred from the sync run itself: the caller snapshots the
- * newest entry's key when a run starts (status "syncing") and hands it in
- * here once the run finishes with received_items > 0. Only an entry that
- * became the newest during that run is a candidate. A local copy made in
- * the same window can also move the top, but then the candidate is exactly
- * what the user just copied, so writing it back is a no-op.
+ * hash, see apply_remote_changes in cloud_sync.rs), so "arrived in this
+ * run" is inferred by the caller persisting the set of entry keys it saw
+ * at the last evaluation: a key outside that set is new or was bumped by
+ * a re-copy. The previous design instead compared only the single newest
+ * entry before/after the run, which missed arrivals whenever the sync
+ * events raced the UI or a peer file sat on top of the history.
+ *
+ * Safety property kept from that design: a candidate must not be older
+ * than the newest pre-existing entry — if this device already holds
+ * something newer, the clipboard keeps it.
  */
 
 /** localStorage key for the last auto-applied entry version. */
@@ -68,27 +71,42 @@ export const isAutoApplicable = (item: ClipboardEntry): boolean => {
     return !hasSensitiveTag(item.tags);
 };
 
-export interface AutoApplyDecisionInput {
-    /** Newest entry after the sync run (null when history is empty). */
-    candidate: ClipboardEntry | null;
-    /** autoApplyItemKey of the newest entry when the sync run started. */
-    topKeyAtSyncStart: string | null;
-    /** Persisted key of the last entry version already auto-applied. */
-    lastAppliedKey: string | null;
-}
-
-export const shouldAutoApply = ({
-    candidate,
-    topKeyAtSyncStart,
-    lastAppliedKey,
-}: AutoApplyDecisionInput): boolean => {
-    if (!candidate || topKeyAtSyncStart === null) return false;
-    if (!isAutoApplicable(candidate)) return false;
-    const key = autoApplyItemKey(candidate);
-    // The newest entry did not change during this sync run: whatever was
-    // received is older than what this device already had on top.
-    if (key === topKeyAtSyncStart) return false;
-    // This exact version was already put on the clipboard once.
-    if (key === lastAppliedKey) return false;
-    return true;
+/**
+ * Pick the entry to auto-apply from the newest-first history page, or
+ * null. Scans newest to oldest:
+ * - entries whose key is in `seenKeys` predate the last evaluation;
+ *   the newest of them sets the bar a candidate must not be older than.
+ * - a new entry that cannot be pasted (file / video / sensitive) is
+ *   skipped, not a blocker: a peer text under it still applies.
+ * - the last-applied version ends the scan: everything under it is
+ *   older than what the clipboard already received once.
+ */
+export const pickAutoApplyCandidate = (
+    items: readonly ClipboardEntry[],
+    seenKeys: ReadonlySet<string>,
+    lastAppliedKey: string | null
+): ClipboardEntry | null => {
+    const sorted = items
+        .filter((item) => item.id > 0)
+        .sort((a, b) => itemSortKey(b) - itemSortKey(a) || b.id - a.id);
+    let newestSeenSortKey: number | null = null;
+    for (const item of sorted) {
+        if (seenKeys.has(autoApplyItemKey(item))) {
+            const key = itemSortKey(item);
+            if (newestSeenSortKey === null || key > newestSeenSortKey) {
+                newestSeenSortKey = key;
+            }
+        }
+    }
+    for (const item of sorted) {
+        const key = autoApplyItemKey(item);
+        if (seenKeys.has(key)) continue;
+        if (key === lastAppliedKey) return null;
+        if (!isAutoApplicable(item)) continue;
+        if (newestSeenSortKey !== null && itemSortKey(item) < newestSeenSortKey) {
+            return null;
+        }
+        return item;
+    }
+    return null;
 };

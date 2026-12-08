@@ -228,6 +228,7 @@ fn main() -> AppResult<()> {
             app::commands::reset_settings,
             app::commands::get_relay_status,
             app::commands::get_relay_running,
+            app::commands::get_relay_last_error,
             app::commands::restart_relay_client,
             app::commands::get_cloud_sync_status,
             app::commands::restart_cloud_sync_client,

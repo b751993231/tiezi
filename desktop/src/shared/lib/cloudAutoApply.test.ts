@@ -3,8 +3,8 @@ import type { ClipboardEntry } from "../types/clipboard";
 import {
     autoApplyItemKey,
     isAutoApplicable,
+    pickAutoApplyCandidate,
     pickNewestItem,
-    shouldAutoApply,
 } from "./cloudAutoApply";
 
 const entry = (overrides: Partial<ClipboardEntry>): ClipboardEntry => ({
@@ -80,59 +80,58 @@ describe("cloudAutoApply isAutoApplicable", () => {
     });
 });
 
-describe("cloudAutoApply shouldAutoApply", () => {
-    const candidate = entry({ id: 2, sort_at: 2000, timestamp: 2000 });
+describe("cloudAutoApply pickAutoApplyCandidate", () => {
+    const localTop = entry({ id: 1, sort_at: 1000, timestamp: 1000 });
+    const seenOf = (...items: ClipboardEntry[]): Set<string> =>
+        new Set(items.map(autoApplyItemKey));
 
-    it("applies a remote entry that became the newest during the sync run", () => {
-        expect(
-            shouldAutoApply({ candidate, topKeyAtSyncStart: "1:1000", lastAppliedKey: "1:1000" })
-        ).toBe(true);
+    it("applies a peer entry that arrived in this run and is the newest overall", () => {
+        const peer = entry({ id: 2, sort_at: 2000, timestamp: 2000 });
+        expect(pickAutoApplyCandidate([peer, localTop], seenOf(localTop), null)?.id).toBe(2);
     });
 
-    it("does not apply when the newest entry did not change during the run", () => {
-        expect(
-            shouldAutoApply({
-                candidate,
-                topKeyAtSyncStart: autoApplyItemKey(candidate),
-                lastAppliedKey: null,
-            })
-        ).toBe(false);
+    it("skips a peer file that arrived on top and applies the peer text under it", () => {
+        const file = entry({ id: 9, content_type: "file", sort_at: 9000, timestamp: 9000 });
+        const text = entry({ id: 8, sort_at: 8000, timestamp: 8000 });
+        expect(pickAutoApplyCandidate([file, text, localTop], seenOf(localTop), null)?.id).toBe(8);
+    });
+
+    it("does not apply a peer entry older than the pre-existing newest entry", () => {
+        const peerOld = entry({ id: 2, sort_at: 500, timestamp: 500 });
+        expect(pickAutoApplyCandidate([localTop, peerOld], seenOf(localTop), null)).toBeNull();
     });
 
     it("does not apply the same entry version twice", () => {
+        const peer = entry({ id: 2, sort_at: 2000, timestamp: 2000 });
         expect(
-            shouldAutoApply({
-                candidate,
-                topKeyAtSyncStart: "1:1000",
-                lastAppliedKey: autoApplyItemKey(candidate),
-            })
-        ).toBe(false);
+            pickAutoApplyCandidate([peer, localTop], seenOf(localTop), autoApplyItemKey(peer))
+        ).toBeNull();
     });
 
-    it("applies again when the same entry is re-copied remotely (new version)", () => {
-        const recopied = entry({ id: 2, sort_at: 6000, timestamp: 6000 });
+    it("applies a re-copied entry again (same row, bumped sort_at, new key)", () => {
+        const before = entry({ id: 7, sort_at: 1000, timestamp: 1000 });
+        const recopied = entry({ id: 7, sort_at: 4000, timestamp: 4000 });
         expect(
-            shouldAutoApply({
-                candidate: recopied,
-                topKeyAtSyncStart: "1:1000",
-                lastAppliedKey: autoApplyItemKey(candidate),
-            })
-        ).toBe(true);
+            pickAutoApplyCandidate(
+                [recopied, localTop],
+                seenOf(before, localTop),
+                autoApplyItemKey(before)
+            )?.id
+        ).toBe(7);
     });
 
-    it("requires a sync-start snapshot and a candidate", () => {
-        expect(
-            shouldAutoApply({ candidate, topKeyAtSyncStart: null, lastAppliedKey: null })
-        ).toBe(false);
-        expect(
-            shouldAutoApply({ candidate: null, topKeyAtSyncStart: "1:1000", lastAppliedKey: null })
-        ).toBe(false);
+    it("applies nothing when nothing arrived in this run", () => {
+        expect(pickAutoApplyCandidate([localTop], seenOf(localTop), null)).toBeNull();
+        expect(pickAutoApplyCandidate([], new Set(), null)).toBeNull();
     });
 
-    it("never applies a non-applicable newest entry", () => {
+    it("applies nothing when only a peer file arrived", () => {
         const file = entry({ id: 9, content_type: "file", sort_at: 9000, timestamp: 9000 });
-        expect(
-            shouldAutoApply({ candidate: file, topKeyAtSyncStart: "1:1000", lastAppliedKey: null })
-        ).toBe(false);
+        expect(pickAutoApplyCandidate([file, localTop], seenOf(localTop), null)).toBeNull();
+    });
+
+    it("ignores session-only entries as candidates", () => {
+        const session = entry({ id: -1, sort_at: 9000, timestamp: 9000 });
+        expect(pickAutoApplyCandidate([session, localTop], seenOf(localTop), null)).toBeNull();
     });
 });

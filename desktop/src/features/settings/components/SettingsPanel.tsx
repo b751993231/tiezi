@@ -354,6 +354,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
         portable: false
     });
     const [relayStatus, setRelayStatus] = useState<"connected" | "disconnected" | "connecting">("disconnected");
+    const [relayLastError, setRelayLastError] = useState<{ reason: string; at_unix: number } | null>(null);
     const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatusPayload>({
         state: "disabled",
         running: false,
@@ -482,6 +483,9 @@ const SettingsPanel = (props: SettingsPanelProps) => {
         const unlistenRelay = listen<string>("relay-status", (event) => {
             console.log('[RELAY STATUS] Received status:', event.payload);
             setRelayStatus(event.payload as "connected" | "disconnected" | "connecting");
+            invoke<{ reason: string; at_unix: number } | null>("get_relay_last_error")
+                .then(setRelayLastError)
+                .catch(console.error);
         });
 
         let unlistenCloud: Promise<() => void> | null = null;
@@ -496,9 +500,11 @@ const SettingsPanel = (props: SettingsPanelProps) => {
 
         Promise.all([
             invoke<boolean>("get_relay_status"),
-            invoke<boolean>("get_relay_running")
-        ]).then(([connected, running]) => {
+            invoke<boolean>("get_relay_running"),
+            invoke<{ reason: string; at_unix: number } | null>("get_relay_last_error")
+        ]).then(([connected, running, lastError]) => {
             console.log('[RELAY INIT] connected:', connected, 'running:', running);
+            setRelayLastError(lastError);
             if (connected) {
                 setRelayStatus("connected");
             } else if (running) {
@@ -703,6 +709,7 @@ const SettingsPanel = (props: SettingsPanelProps) => {
                     LabelWithHint={LabelWithHint}
                     relayEnabled={relayEnabled}
                     relayStatus={relayStatus}
+                    relayLastError={relayLastError}
                     setRelayEnabled={setRelayEnabled}
                     saveRelay={saveRelay}
                     relayUrl={relayUrl}

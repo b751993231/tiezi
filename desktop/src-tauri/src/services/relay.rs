@@ -39,6 +39,40 @@ static RELAY_RECONNECT_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 static RELAY_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RELAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Fingerprint of the relay config the client loop last used (0 = none or
+/// not yet read). Lets the watchdog notice when the address/token changed
+/// while the loop was asleep in its reconnect backoff.
+static RELAY_KNOWN_CONFIG_FP: AtomicU64 = AtomicU64::new(0);
+static RELAY_WATCHDOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Most recent relay disconnect, kept so the settings page can show *why*
+/// the status dot is red instead of leaving the user to guess.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RelayLastError {
+    pub reason: String,
+    pub at_unix: i64,
+}
+
+static RELAY_LAST_ERROR: Mutex<Option<RelayLastError>> = Mutex::new(None);
+
+pub fn get_relay_last_error() -> Option<RelayLastError> {
+    RELAY_LAST_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+fn set_relay_last_error(reason: &str) {
+    if let Ok(mut guard) = RELAY_LAST_ERROR.lock() {
+        *guard = Some(RelayLastError {
+            reason: reason.to_string(),
+            at_unix: chrono::Utc::now().timestamp(),
+        });
+    }
+}
+
+fn clear_relay_last_error() {
+    if let Ok(mut guard) = RELAY_LAST_ERROR.lock() {
+        *guard = None;
+    }
+}
 
 struct RelaySender {
     tx: mpsc::Sender<String>,
@@ -64,6 +98,48 @@ fn clear_relay_sender() {
 fn reconnect_delay(attempt: u32) -> Duration {
     // Clamp before exponentiation so a long offline period cannot overflow.
     Duration::from_secs((5u64 << attempt.saturating_sub(1).min(4)).min(60))
+}
+
+/// Hash of the relay address + token (never logged). Only used to notice
+/// that the settings changed; the token itself is never compared or stored.
+fn relay_config_fingerprint(cfg: &RelayConfig) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cfg.url.hash(&mut hasher);
+    cfg.token.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayWatchdogAction {
+    None,
+    /// The client task is gone (it can only exit by panicking) while the
+    /// relay is configured: spawn it again.
+    Respawn,
+    /// The client task is alive but disconnected, and the settings changed
+    /// underneath it: wake it out of its backoff so it reconnects with the
+    /// new address/token instead of waiting for a manual toggle.
+    Restart,
+}
+
+/// Pure decision for the watchdog tick, kept separate so it can be tested
+/// without an app handle.
+fn relay_watchdog_action(
+    config_present: bool,
+    connected: bool,
+    task_active: bool,
+    current_fp: u64,
+    known_fp: u64,
+) -> RelayWatchdogAction {
+    if !config_present {
+        return RelayWatchdogAction::None;
+    }
+    if !task_active {
+        return RelayWatchdogAction::Respawn;
+    }
+    if !connected && current_fp != known_fp {
+        return RelayWatchdogAction::Restart;
+    }
+    RelayWatchdogAction::None
 }
 
 async fn wait_or_restart(delay: Duration, generation: u64) {
@@ -213,6 +289,40 @@ pub fn start_relay_client(app: AppHandle) {
         return;
     }
 
+    // Watchdog: the retry loop inside the client task cannot recover a task
+    // that is no longer running, or a config change that lands while it
+    // sleeps in backoff without a restart signal (2026-12-06: the desktop
+    // status dot stayed red until the user toggled the switch by hand).
+    // One watchdog per process; it outlives the client task, so a panic in
+    // the client is repaired by a respawn instead of a stuck red dot.
+    if !RELAY_WATCHDOG_ACTIVE.swap(true, Ordering::Relaxed) {
+        let watchdog_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(15)).await;
+                let config = get_relay_config(&watchdog_app);
+                let action = relay_watchdog_action(
+                    config.is_some(),
+                    RELAY_CONNECTED.load(Ordering::Relaxed),
+                    RELAY_TASK_ACTIVE.load(Ordering::Relaxed),
+                    config.as_ref().map(relay_config_fingerprint).unwrap_or(0),
+                    RELAY_KNOWN_CONFIG_FP.load(Ordering::Relaxed),
+                );
+                match action {
+                    RelayWatchdogAction::Respawn => {
+                        info!(">>> [RELAY] Watchdog: relay task is gone; restarting it.");
+                        start_relay_client(watchdog_app.clone());
+                    }
+                    RelayWatchdogAction::Restart => {
+                        info!(">>> [RELAY] Watchdog: relay settings changed while disconnected; reconnecting.");
+                        restart_relay_client(watchdog_app.clone());
+                    }
+                    RelayWatchdogAction::None => {}
+                }
+            }
+        });
+    }
+
     tauri::async_runtime::spawn(async move {
         let _guard = RelayTaskGuard;
         let mut notice_receiver = NoticeReceiver::default();
@@ -223,6 +333,10 @@ pub fn start_relay_client(app: AppHandle) {
             RELAY_CONNECTED.store(false, Ordering::Relaxed);
             let generation = RELAY_GENERATION.load(Ordering::Relaxed);
             let config = get_relay_config(&app);
+            RELAY_KNOWN_CONFIG_FP.store(
+                config.as_ref().map(relay_config_fingerprint).unwrap_or(0),
+                Ordering::Relaxed,
+            );
 
             if let Some(cfg) = config {
                 if !RELAY_RUNNING.load(Ordering::Relaxed) {
@@ -234,17 +348,12 @@ pub fn start_relay_client(app: AppHandle) {
                 let device_id = relay_device_id(&app);
                 info!(">>> [RELAY] Connecting to '{}' (Device: {})", cfg.url, device_id);
 
-                let connect_result = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    connect_and_run(&app, &cfg, &device_id, generation, &mut notice_receiver),
-                )
-                .await;
-
-                let (connected_for, failure) = match connect_result {
-                    Ok((duration, None)) => (duration, None),
-                    Ok((duration, Some(reason))) => (duration, Some(reason)),
-                    Err(_) => (Duration::ZERO, Some("connection timed out".to_string())),
-                };
+                // No timeout around this call: connect_and_run owns the
+                // whole connection lifetime, and only its connect phase
+                // carries a deadline. A timeout here once killed every
+                // healthy connection after 30s ("connection timed out").
+                let (connected_for, failure) =
+                    connect_and_run(&app, &cfg, &device_id, generation, &mut notice_receiver).await;
 
                 RELAY_RUNNING.store(false, Ordering::Relaxed);
                 RELAY_CONNECTED.store(false, Ordering::Relaxed);
@@ -259,6 +368,7 @@ pub fn start_relay_client(app: AppHandle) {
                 }
 
                 if let Some(reason) = failure {
+                    set_relay_last_error(&reason);
                     error!(">>> [RELAY] Connection ended: {}", reason);
                 }
                 // Back off before reconnecting. A connection that keeps
@@ -300,54 +410,68 @@ async fn connect_and_run(
     notice_receiver: &mut NoticeReceiver,
 ) -> (Duration, Option<String>) {
     let started = Instant::now();
-    let mut request = match cfg.url.as_str().into_client_request() {
-        Ok(request) => request,
-        Err(e) => return (Duration::ZERO, Some(format!("invalid relay url: {}", e))),
-    };
-    let Ok(token_header) = http::HeaderValue::from_str(&format!("Bearer {}", cfg.token)) else {
-        return (Duration::ZERO, Some("relay token is not a valid header value".to_string()));
-    };
-    request
-        .headers_mut()
-        .insert(http::header::AUTHORIZATION, token_header);
+    // The 30s deadline covers ONLY this connect phase (TCP + handshake +
+    // hello/welcome). It must never wrap the frame loop below: a healthy
+    // connection lives far longer than 30s.
+    let connect_phase = async {
+        let mut request = cfg
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("invalid relay url: {}", e))?;
+        let token_header = http::HeaderValue::from_str(&format!("Bearer {}", cfg.token))
+            .map_err(|_| "relay token is not a valid header value".to_string())?;
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, token_header);
 
-    let (stream, _response) = match tokio_tungstenite::connect_async(request).await {
-        Ok(pair) => pair,
-        Err(e) => return (Duration::ZERO, Some(format!("connect failed: {}", e))),
-    };
-    let (mut write, mut read) = stream.split();
+        let (stream, _response) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| format!("connect failed: {}", e))?;
+        let (mut write, mut read) = stream.split();
 
-    let hello = serde_json::json!({ "type": "hello", "device_id": device_id }).to_string();
-    if let Err(e) = write.send(Message::Text(hello.into())).await {
-        return (Duration::ZERO, Some(format!("hello failed: {}", e)));
-    }
-    // The relay answers hello with a welcome frame; anything else (or a
-    // close) means this connection is not usable.
-    let welcomed = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(message) = read.next().await {
-            match message {
-                Ok(Message::Text(text)) => {
-                    let value: serde_json::Value = match serde_json::from_str(&text) {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    };
-                    if value.get("type").and_then(|t| t.as_str()) == Some("welcome") {
-                        return Ok(());
+        let hello = serde_json::json!({ "type": "hello", "device_id": device_id }).to_string();
+        write
+            .send(Message::Text(hello.into()))
+            .await
+            .map_err(|e| format!("hello failed: {}", e))?;
+
+        // The relay answers hello with a welcome frame; anything else (or
+        // a close) means this connection is not usable.
+        let welcomed = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(message) = read.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        let value: serde_json::Value = match serde_json::from_str(&text) {
+                            Ok(value) => value,
+                            Err(_) => continue,
+                        };
+                        if value.get("type").and_then(|t| t.as_str()) == Some("welcome") {
+                            return Ok(());
+                        }
                     }
+                    Ok(Message::Close(_)) => return Err("closed by relay".to_string()),
+                    Ok(_) => continue,
+                    Err(e) => return Err(format!("read failed: {}", e)),
                 }
-                Ok(Message::Close(_)) => return Err("closed by relay".to_string()),
-                Ok(_) => continue,
-                Err(e) => return Err(format!("read failed: {}", e)),
             }
+            Err("relay closed the connection".to_string())
+        })
+        .await;
+        match welcomed {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => return Err(reason),
+            Err(_) => return Err("welcome timed out".to_string()),
         }
-        Err("relay closed the connection".to_string())
-    })
-    .await;
-    match welcomed {
-        Ok(Ok(())) => {}
-        Ok(Err(reason)) => return (Duration::ZERO, Some(reason)),
-        Err(_) => return (Duration::ZERO, Some("welcome timed out".to_string())),
-    }
+
+        Ok((write, read))
+    };
+    let (mut write, mut read) =
+        match tokio::time::timeout(Duration::from_secs(30), connect_phase).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(reason)) => return (Duration::ZERO, Some(reason)),
+            Err(_) => return (Duration::ZERO, Some("connection timed out".to_string())),
+        };
 
     let (tx, mut rx) = mpsc::channel::<String>(32);
     if let Ok(mut sender) = relay_sender().lock() {
@@ -355,6 +479,7 @@ async fn connect_and_run(
     }
     RELAY_CONNECTED.store(true, Ordering::Relaxed);
     let _ = app.emit("relay-status", "connected");
+    clear_relay_last_error();
     info!(">>> [RELAY] Connection Established.");
     // Catch changes published while this computer was disconnected.
     crate::services::cloud_sync::request_cloud_sync(app.clone());
@@ -487,6 +612,23 @@ fn handle_frame(app: &AppHandle, text: &str, notice_receiver: &mut NoticeReceive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_watchdog_action_covers_stuck_states() {
+        use RelayWatchdogAction as Action;
+        // No config: leave it alone.
+        assert_eq!(relay_watchdog_action(false, false, false, 0, 0), Action::None);
+        // Connected: leave it alone even if the fingerprint looks stale.
+        assert_eq!(relay_watchdog_action(true, true, true, 7, 3), Action::None);
+        // Task gone while configured: respawn it (covers a panic/exit).
+        assert_eq!(relay_watchdog_action(true, false, false, 7, 7), Action::Respawn);
+        // Task alive but the settings changed under it while disconnected:
+        // restart it so the new address/token is picked up at once.
+        assert_eq!(relay_watchdog_action(true, false, true, 7, 3), Action::Restart);
+        // Task alive, same settings, still backing off: let its own retry
+        // loop work; no extra restart.
+        assert_eq!(relay_watchdog_action(true, false, true, 7, 7), Action::None);
+    }
 
     #[test]
     fn reconnect_backoff_is_bounded_even_after_a_long_outage() {
