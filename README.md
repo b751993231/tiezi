@@ -4,13 +4,13 @@
 
 ## 预览
 
-桌面端：
+**桌面端**
 
-<img src="docs/images/desktop-main.png" width="420" alt="桌面端主界面"> <img src="docs/images/desktop-settings.png" width="300" alt="桌面端设置">
+<img src="docs/images/desktop-main.png" height="480" alt="桌面端主界面"> <img src="docs/images/desktop-settings.png" height="480" alt="桌面端设置">
 
-安卓端：
+**安卓端**
 
-<img src="docs/images/mobile-main.jpg" width="300" alt="安卓端主界面"> <img src="docs/images/mobile-settings.jpg" width="300" alt="安卓端设置">
+<img src="docs/images/mobile-main.jpg" height="480" alt="安卓端主界面"> <img src="docs/images/mobile-settings.jpg" height="480" alt="安卓端设置">
 
 ## 组成
 
