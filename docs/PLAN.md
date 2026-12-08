@@ -31,3 +31,4 @@ Kai 已静态审过源码：无后门/偷传，本地 AES-256-GCM 加密落盘�
 ## 改名（2026-12-05 用户令）
 程序显示名改为「铁子」，英文名 tiezi。已改：桌面 productName/窗口标题/标识 com.tiezi/exe 名 tiezi-app/三语界面文案、手机 app 名/包名 com.selfhost.tiezi/scheme tiezi/模块 tiezi-resident、两端二维码类型 tiezi-relay / tiezi-webdav。验证：桌面 tsc 0 + vitest 187/187；手机 tsc 0 + 向量/集成测试全过。
 有意不改：加密格式常量（TZE1/TZL1、tiez-e2e-v1、tiez-lan-v1 等域分离标签，改了破坏已验互通）、localStorage 键名（tiez_*）、旁路由中转服务名 tiez-relay（内部名不可见）、工作区目录名。
+
