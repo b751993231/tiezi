@@ -6,7 +6,7 @@
 
 桌面端：
 
-<img src="docs/images/desktop-main.jpg" width="420" alt="桌面端主界面"> <img src="docs/images/desktop-settings.jpg" width="300" alt="桌面端设置">
+<img src="docs/images/desktop-main.png" width="420" alt="桌面端主界面"> <img src="docs/images/desktop-settings.png" width="300" alt="桌面端设置">
 
 安卓端：
 
