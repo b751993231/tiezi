@@ -286,3 +286,4 @@ Write-Host "  SHA256：$hash"
 Write-Host ""
 Write-Host '双击安装包即可安装（当前用户安装，不需要管理员）。装完在设置里填中转地址+令牌、WebDAV 与 E2E 密钥即可使用。'
 Pause-End
+
