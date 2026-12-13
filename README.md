@@ -6,7 +6,7 @@
 
 **桌面端**
 
-<img src="docs/images/desktop-main.png" height="480" alt="桌面端主界面"> <img src="docs/images/desktop-settings.png" height="480" alt="桌面端设置">
+<img src="docs/images/desktop-main.png" height="480" alt="桌面端主界面"> <img src="docs/images/desktop-settings.png" height="480" alt="桌面端设置"> <img src="docs/images/desktop-transfer.jpg" height="480" alt="桌面端局域网互传">
 
 **安卓端**
 
