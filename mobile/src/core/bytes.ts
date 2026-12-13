@@ -103,10 +103,28 @@ const IMAGE_SIGNATURES: Array<{ mime: string; test: (b: Uint8Array) => boolean }
   { mime: 'image/bmp', test: (b) => b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d },
 ];
 
+/**
+ * Collapse accidentally repeated data-URL prefixes
+ * ("data:...;base64,data:...;base64,..." -> "data:...;base64,...").
+ * One phone build stored clipboard images that way; no decoder accepts
+ * the doubled form, so reads repair it on the way out.
+ */
+export function collapseDataUrlPrefixes(text: string): string {
+  let out = text;
+  while (out.startsWith('data:')) {
+    const comma = out.indexOf(',');
+    if (comma < 0) break;
+    const rest = out.slice(comma + 1);
+    if (!rest.startsWith('data:')) break;
+    out = rest;
+  }
+  return out;
+}
+
 /** An image blob's bytes back into a data URL (blobs hold data URLs or raw image bytes). */
 export function imageBytesToDataUrl(bytes: Uint8Array): string {
   const asText = utf8Decode(bytes).trim();
-  if (asText.startsWith('data:image/')) return asText;
+  if (asText.startsWith('data:image/')) return collapseDataUrlPrefixes(asText);
   const hit = IMAGE_SIGNATURES.find((s) => s.test(bytes));
   return `data:${hit?.mime ?? 'image/png'};base64,${b64Encode(bytes)}`;
 }

@@ -510,7 +510,13 @@ pub fn seed_defaults(conn: &Connection) -> Result<()> {
         [],
     );
     let _ = conn.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES ('cloud_sync_interval_sec', '30')",
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('cloud_sync_interval_sec', '5')",
+        [],
+    );
+    // One-time migration: stock 30/120s poll defaults -> 5s (user order
+    // 2026-12-13); a value the user picked themselves is left alone.
+    let _ = conn.execute(
+        "UPDATE settings SET value = '5' WHERE key = 'cloud_sync_interval_sec' AND value IN ('30', '120')",
         [],
     );
     let _ = conn.execute(

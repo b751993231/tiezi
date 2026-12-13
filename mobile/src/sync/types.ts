@@ -1,5 +1,6 @@
 // Wire types of the WebDAV sync layout, mirroring the desktop's
 // cloud_sync.rs structures field for field (serde defaults included).
+import { collapseDataUrlPrefixes } from '../core/bytes';
 
 export type CloudItem = {
   content_type: string;
@@ -68,9 +69,19 @@ export const emptyDeviceHead = (): DeviceHead => ({
 /** Fill in the fields serde would default on the desktop side. */
 export function normalizeItem(raw: Partial<CloudItem> & { content_type: string; content: string }): CloudItem {
   const timestamp = raw.timestamp ?? Date.now();
+  // Image payloads are data URLs. A stored item can still carry the
+  // double-prefixed form one build produced; collapse it wherever an
+  // item is (re)normalized, and never let a data URL pose as the
+  // preview text (the desktop's placeholder is "[Image Content]").
+  const content =
+    raw.content_type === 'image' ? collapseDataUrlPrefixes(raw.content) : raw.content;
+  let preview = raw.preview;
+  if (raw.content_type === 'image' && (!preview || preview.startsWith('data:'))) {
+    preview = '[Image Content]';
+  }
   return {
     content_type: raw.content_type,
-    content: raw.content,
+    content,
     content_hash: raw.content_hash ?? 0,
     deleted_at: raw.deleted_at ?? 0,
     html_content: raw.html_content ?? null,
@@ -81,7 +92,7 @@ export function normalizeItem(raw: Partial<CloudItem> & { content_type: string; 
     created_at: raw.created_at || timestamp,
     last_used_at: raw.last_used_at ?? 0,
     sort_at: raw.sort_at || timestamp,
-    preview: raw.preview ?? raw.content.slice(0, 160),
+    preview: preview ?? content.slice(0, 160),
     is_pinned: raw.is_pinned ?? false,
     tags: Array.isArray(raw.tags) ? raw.tags : [],
     use_count: raw.use_count ?? 0,

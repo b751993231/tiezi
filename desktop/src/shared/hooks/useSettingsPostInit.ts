@@ -383,7 +383,7 @@ export const useSettingsPostInit = ({
     setCloudSyncProvider(settings["cloud_sync_provider"] === "http" ? "http" : "webdav");
     setCloudSyncServer(settings["cloud_sync_server"] || "");
     setCloudSyncApiKey(settings["cloud_sync_api_key"] || "");
-    setCloudSyncIntervalSec(settings["cloud_sync_interval_sec"] || "120");
+    setCloudSyncIntervalSec(settings["cloud_sync_interval_sec"] || "5");
     setCloudSyncSnapshotIntervalMin(settings["cloud_sync_snapshot_interval_min"] || "720");
     setCloudSyncWebdavUrl(settings["cloud_sync_webdav_url"] || "");
     setCloudSyncWebdavUsername(settings["cloud_sync_webdav_username"] || "");

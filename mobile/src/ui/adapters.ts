@@ -13,7 +13,13 @@ export const clipboardAdapter: ClipboardAdapter = {
     try {
       const image = await Clipboard.getImageAsync({ format: 'png' });
       if (image && typeof image.data === 'string' && image.data) {
-        return `data:image/png;base64,${image.data}`;
+        // Depending on platform/version Expo returns either a bare
+        // base64 payload or a full data URL. Prepending the prefix to
+        // the latter doubled it ("data:...;base64,data:...;base64,..."),
+        // a string no image decoder on either end accepts.
+        return image.data.startsWith('data:')
+          ? image.data
+          : `data:image/png;base64,${image.data}`;
       }
     } catch {
       // No image on the clipboard (or the platform refused).
@@ -24,7 +30,15 @@ export const clipboardAdapter: ClipboardAdapter = {
     await Clipboard.setStringAsync(text);
   },
   async setImageDataUrl(dataUrl: string) {
-    const base64 = dataUrl.replace(/^data:[^,]*,/, '');
+    // Strip every leading data-URL prefix, not just one: items stored
+    // by the double-prefix build would otherwise hand Expo a payload
+    // that still starts with "data:" and is not valid base64.
+    let base64 = dataUrl;
+    while (base64.startsWith('data:')) {
+      const comma = base64.indexOf(',');
+      if (comma < 0) break;
+      base64 = base64.slice(comma + 1);
+    }
     await Clipboard.setImageAsync(base64);
   },
 };

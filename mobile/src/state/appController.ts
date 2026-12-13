@@ -304,9 +304,9 @@ export class AppController {
         // peer item the sync brings in.
         const key = syncKeyOf(captured);
         const local = await this.engine.loadLocalItems();
+        if (captured.content_type === 'text') freshText = captured.content;
         if (!key || !local.some((entry) => syncKeyOf(entry) === key)) {
           await this.engine.upsertLocalItem(captured);
-          if (captured.content_type === 'text') freshText = captured.content;
           // Upload the fresh capture promptly instead of leaving it
           // for whenever the next sync happens to run.
           await this.syncNow();

@@ -21,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 use urlencoding::decode;
 
-const DEFAULT_INTERVAL_SECS: u64 = 30;
+const DEFAULT_INTERVAL_SECS: u64 = 5;
 const MIN_INTERVAL_SECS: u64 = 5;
 const MAX_INTERVAL_SECS: u64 = 3600;
 const DEFAULT_SNAPSHOT_INTERVAL_MIN: i64 = 720;
@@ -842,7 +842,21 @@ fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
 
 fn image_data_url_from_blob_bytes(bytes: &[u8]) -> Option<String> {
     if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim();
+        let mut trimmed = text.trim();
+        // Collapse accidentally repeated prefixes
+        // ("data:...;base64,data:...;base64,..."): a phone build once
+        // stored clipboard images that way, and no image decoder
+        // accepts the doubled form.
+        while trimmed.starts_with("data:image/") {
+            let Some(comma) = trimmed.find(',') else {
+                break;
+            };
+            let rest = trimmed[comma + 1..].trim_start();
+            if !rest.starts_with("data:image/") {
+                break;
+            }
+            trimmed = rest;
+        }
         if trimmed.starts_with("data:image/") {
             return Some(trimmed.to_string());
         }
@@ -4748,6 +4762,22 @@ mod tests {
         .await
         .unwrap();
         assert!(requested.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_double_prefixed_image_blob_url_collapses_to_one_prefix() {
+        use super::image_data_url_from_blob_bytes;
+        let single = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+        let doubled = format!("data:image/png;base64,{single}");
+        assert_eq!(
+            image_data_url_from_blob_bytes(doubled.as_bytes()).as_deref(),
+            Some(single)
+        );
+        // A well-formed blob is returned unchanged.
+        assert_eq!(
+            image_data_url_from_blob_bytes(single.as_bytes()).as_deref(),
+            Some(single)
+        );
     }
 
     #[test]
