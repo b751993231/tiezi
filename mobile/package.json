@@ -39,5 +39,5 @@
     "test:vectors": "node --experimental-transform-types --import ./tests/register.mjs scripts/e2e-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/lan-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/relay-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/keybackup-vectors.test.mts && node --experimental-transform-types --import ./tests/register.mjs scripts/autoapply-vectors.test.mts",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.2.0"
+  "version": "1.2.1"
 }

@@ -1049,6 +1049,29 @@ async fn upload_item_blobs(
             item.content_blob_hash = Some(hash);
             item.content = String::new();
         }
+    } else if item.content_type == "file" {
+        // File copies sync the file itself, not just its desktop path:
+        // bytes go into a content blob, content keeps the path (the
+        // filename rides in preview). Single file, capped.
+        let path = item.content.lines().next().unwrap_or("").trim();
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_file() && meta.len() <= 50 * 1024 * 1024 {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let relative_hash = blob_name_for(cfg, &bytes);
+                    let relative = get_blob_path(blobs_path, BLOB_KIND_CONTENT, &relative_hash);
+                    let cache_key = blob_cache_storage_key(cfg, &relative);
+                    if !blob_cache.contains_key(&cache_key) {
+                        upload_webdav_blob(client, cfg, blobs_path, BLOB_KIND_CONTENT, &bytes)
+                            .await?;
+                    }
+                    blob_cache.insert(cache_key, now_ms());
+                    item.content_blob_hash = Some(relative_hash);
+                    if let Some(name) = std::path::Path::new(path).file_name() {
+                        item.preview = name.to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
     } else {
         let bytes = item.content.as_bytes();
         if bytes.len() > BLOB_THRESHOLD_CONTENT {
@@ -1129,7 +1152,7 @@ async fn hydrate_item_blobs(
             item.content = get_app_data_dir(app)
                 .and_then(|data_dir| crate::database::save_image_to_file(&data_url, &data_dir))
                 .unwrap_or(data_url);
-        } else {
+        } else if item.content_type != "file" {
             item.content = String::from_utf8(bytes).unwrap_or_default();
         }
     }

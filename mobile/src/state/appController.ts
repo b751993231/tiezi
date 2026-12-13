@@ -18,6 +18,7 @@ import { normalizeItem, type CloudItem, type SyncHead } from '../sync/types';
 import { WebDavClient, normalizeBasePath } from '../sync/webdav';
 import { asyncStorageKv, loadSettings, saveSettings, type Settings } from '../store/settings';
 import { SyncGate } from './syncGate';
+import { openReceivedFile, saveReceivedFile } from '../lan/receivedFiles';
 import { applyConfigQr, type ConfigQrPayload } from '../store/configQr';
 import {
   KEY_BACKUP_FILE,
@@ -331,6 +332,27 @@ export class AppController {
   // ---- item actions -------------------------------------------------------
 
   async copyItem(item: CloudItem): Promise<void> {
+    if (item.content_type === 'file' && this.engine) {
+      // File records carry the file bytes in a blob: download into the
+      // received-files list and open it, instead of copying the
+      // desktop path as text.
+      const bytes = await this.engine.downloadContentBlob(item);
+      if (!bytes) {
+        this.postSyncNotice('这个文件还没同步到手机（电脑端需更新到新版）');
+        return;
+      }
+      const name = item.preview || item.content.split(/[\\/]/).pop() || 'file';
+      const record = await saveReceivedFile({
+        messageId: item.timestamp,
+        name,
+        msgType: 'file',
+        senderName: item.source_app || '电脑',
+        bytes,
+      });
+      this.postSyncNotice(`已下载到接收文件：${record.name}`);
+      await openReceivedFile(record).catch(() => {});
+      return;
+    }
     const resolved = this.engine ? await this.engine.hydrateItem(item) : item;
     if (resolved.content_type === 'image') {
       await this.clipboard.setImageDataUrl(resolved.content);

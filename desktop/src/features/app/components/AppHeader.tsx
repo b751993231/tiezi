@@ -70,7 +70,6 @@ const AppHeader = ({
   setShowEmojiPanel,
   emojiPanelEnabled,
   chatMode,
-  fileServerEnabled,
   isWindowPinned,
   setIsWindowPinned,
   clearHistory,
@@ -258,16 +257,14 @@ const AppHeader = ({
               </button>
             </>
           )}
-          {fileServerEnabled && (
-            <button
-              className={`btn-icon header-chat-btn ${chatMode && showSettings ? 'active' : ''}`}
-              title={t('file_transfer')}
-              aria-label={t('file_transfer')}
-              onClick={onToggleChat}
-            >
-              <MessageSquare size={16} />
-            </button>
-          )}
+          <button
+            className={`btn-icon header-chat-btn ${chatMode && showSettings ? 'active' : ''}`}
+            title={t('file_transfer')}
+            aria-label={t('file_transfer')}
+            onClick={onToggleChat}
+          >
+            <MessageSquare size={16} />
+          </button>
 
           {!isMac && (
             <button

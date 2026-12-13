@@ -231,13 +231,20 @@ export class SyncEngine {
     if (out.content_blob_hash) {
       const kind = out.content_type === 'image' ? 'image' : 'content';
       const bytes = await this.client.getBlob(kind, out.content_blob_hash);
-      out.content = out.content_type === 'image' ? imageBytesToDataUrl(bytes) : utf8Decode(bytes);
+      if (out.content_type === 'image') out.content = imageBytesToDataUrl(bytes);
+      else if (out.content_type !== 'file') out.content = utf8Decode(bytes);
     }
     if (out.html_blob_hash) {
       const bytes = await this.client.getBlob('html', out.html_blob_hash);
       out.html_content = utf8Decode(bytes);
     }
     return out;
+  }
+
+  /** Raw bytes of an item's content blob (file downloads). */
+  async downloadContentBlob(item: CloudItem): Promise<Uint8Array | null> {
+    if (!item.content_blob_hash) return null;
+    return this.client.getBlob('content', item.content_blob_hash);
   }
 
   // ---- background work -----------------------------------------------------
