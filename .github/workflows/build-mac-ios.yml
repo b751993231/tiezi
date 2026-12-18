@@ -31,7 +31,7 @@ jobs:
         working-directory: mobile
         run: |
           npm ci || npm install
-          npm install -D babel-preset-expo
+          npm install -D babel-preset-expo@~54.0.0 @babel/plugin-transform-private-methods @babel/plugin-transform-class-properties @babel/plugin-transform-private-property-in-object
           node -e "const fs=require('fs');const j=JSON.parse(fs.readFileSync('app.json'));j.expo.ios={bundleIdentifier:'com.selfhost.tiezi',supportsTablet:false,infoPlist:{NSCameraUsageDescription:'允许 铁子 使用相机扫描电脑端的配置二维码和互传二维码。',NSLocalNetworkUsageDescription:'允许 铁子 与同一局域网内的电脑互传文件。',NSAppTransportSecurity:{NSAllowsArbitraryLoads:true}}};fs.writeFileSync('app.json',JSON.stringify(j,null,2))"
           npx expo prebuild --platform ios --no-install
       - name: Pod install
