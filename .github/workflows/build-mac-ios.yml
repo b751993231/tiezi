@@ -1,0 +1,52 @@
+name: build-mac-ios
+on:
+  workflow_dispatch:
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-apple-darwin,x86_64-apple-darwin }
+      - name: Build universal dmg (unsigned)
+        working-directory: desktop
+        run: |
+          npm ci || npm install
+          node scripts/apply-app-version.mjs || true
+          npx tauri build --target universal-apple-darwin --bundles dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tiezi-mac-dmg
+          path: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+  ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Prebuild iOS
+        working-directory: mobile
+        run: |
+          npm ci || npm install
+          node -e "const fs=require('fs');const j=JSON.parse(fs.readFileSync('app.json'));j.expo.ios={bundleIdentifier:'com.selfhost.tiezi',supportsTablet:false,infoPlist:{NSCameraUsageDescription:'允许 铁子 使用相机扫描电脑端的配置二维码和互传二维码。',NSLocalNetworkUsageDescription:'允许 铁子 与同一局域网内的电脑互传文件。',NSAppTransportSecurity:{NSAllowsArbitraryLoads:true}}};fs.writeFileSync('app.json',JSON.stringify(j,null,2))"
+          npx expo prebuild --platform ios --no-install
+      - name: Pod install
+        working-directory: mobile/ios
+        run: pod install
+      - name: Build unsigned IPA
+        working-directory: mobile/ios
+        run: |
+          WS=$(ls -d *.xcworkspace | head -1)
+          SCHEME=$(basename "$WS" .xcworkspace)
+          echo "workspace=$WS scheme=$SCHEME"
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "app=$APP"
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -r ../tiezi-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tiezi-ios-ipa
+          path: mobile/tiezi-ios-unsigned.ipa
